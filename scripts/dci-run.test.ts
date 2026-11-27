@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { fauxAssistantMessage, type Context, type Model } from "@earendil-works/pi-ai";
-import { corpusDocumentIds, createBridgeStreamFn, createReadTool, documentIdIssue, estimateBudgetReserve, parseFinalJson, parseTimeoutSeconds, parseUsage, sandboxArgs, truncate, utf8Prefix, type CorpusSandbox } from "./dci-run.ts";
+import { classifyBashResult, corpusDocumentIds, createBashTool, createBridgeStreamFn, createReadTool, documentIdIssue, estimateBudgetReserve, parseFinalJson, parseTimeoutSeconds, parseUsage, sandboxArgs, truncate, utf8Prefix, type CorpusSandbox } from "./dci-run.ts";
 import { parseAdaptedJson, parsePseudoToolCall, stripModelNoise } from "./adapters/inspect-bridge.ts";
 import { parseRuntimeJson, validateRuntimeDescriptor, type FrozenRuntimeDescriptor } from "./dci-runtime.ts";
 
@@ -27,7 +27,7 @@ type MockUsage = {
 type MockStep =
 	| { type: "tool_call"; name: string; arguments: Record<string, unknown>; id?: string; usage?: MockUsage }
 	| { type: "tool_calls"; calls: Array<{ name: string; arguments: Record<string, unknown>; id?: string }>; usage?: MockUsage }
-	| { type: "final"; text: string; usage?: MockUsage };
+	| { type: "final"; text: string; usage?: MockUsage; stopReason?: "stop" | "length" };
 
 type TraceEvent = { type?: string; toolName?: string; isError?: boolean };
 type StageTiming = {
@@ -39,9 +39,18 @@ type StageTiming = {
 type ControlEvent = { remaining_seconds?: unknown; action?: string; turn?: number; remaining_tokens?: number;
 	forecast?: { finalReserve: number; requiredReadReserve: number; reserve: number } };
 type RunnerResult = Record<string, unknown> & {
-	failure?: { kind?: string } | null;
+	failure?: { kind?: string; message?: string } | null;
 	contract?: { sample_timeout_seconds?: unknown };
+	execution_policy?: { mode?: unknown; max_trajectory_tokens?: unknown; sample_timeout_seconds?: unknown };
+	trajectory_tokens?: unknown;
+	trajectory_input_tokens?: unknown;
+	trajectory_output_tokens?: unknown;
+	trajectory_token_method?: unknown;
+	trajectory_measurement_available?: unknown;
+	token_checks?: Array<Record<string, unknown>>;
+	control_events?: unknown[];
 	usage_summary?: {
+		available?: unknown;
 		input_tokens?: unknown;
 		output_tokens?: unknown;
 		cache_read_tokens?: unknown;
@@ -53,6 +62,12 @@ type RunnerResult = Record<string, unknown> & {
 	body_evidence?: { read_receipts?: unknown[] };
 	agent_runtime?: Record<string, unknown>;
 	trace?: {
+		trajectory_tokens?: unknown;
+		trajectory_input_tokens?: unknown;
+		trajectory_output_tokens?: unknown;
+		trajectory_token_method?: unknown;
+		trajectory_measurement_available?: unknown;
+		messages?: Array<{ role?: string; toolName?: string; isError?: boolean; stopReason?: string }>;
 		events?: TraceEvent[];
 		stage_timing?: StageTiming;
 		control_events?: ControlEvent[];
@@ -112,9 +127,9 @@ async function createFrozenRuntimeFixture(): Promise<FrozenRuntimeFixture> {
 
 async function runV2Mock(
 	steps: MockStep[],
-	tokenBudget?: string,
 	timeoutSeconds: string | null = "30",
 	runtime?: FrozenRuntimeDescriptor,
+	deadlineAtMs?: number,
 ): Promise<RunnerResult> {
 	const root = await mkdtemp(join(tmpdir(), "dci-v2-transcript-"));
 	try {
@@ -129,13 +144,13 @@ async function runV2Mock(
 		await writeFile(mock, JSON.stringify(steps), "utf8");
 		const environment: NodeJS.ProcessEnv = { ...process.env, DCI_PROTOCOL_PROFILE: "document-pool-v2-lite" };
 		delete environment.DCI_PROTOCOL_CONTRACT_SHA256;
-		if (tokenBudget === undefined) delete environment.DCI_DOCUMENT_TOKEN_BUDGET;
-		else environment.DCI_DOCUMENT_TOKEN_BUDGET = tokenBudget;
+		delete environment.DCI_DOCUMENT_TOKEN_BUDGET;
 		const timeoutArgs = timeoutSeconds === null ? [] : ["--timeout-seconds", timeoutSeconds];
 		const runtimeArgs = runtime ? ["--runtime-json", JSON.stringify(runtime)] : [];
+		const deadlineArgs = deadlineAtMs === undefined ? [] : ["--deadline-at-ms", String(deadlineAtMs)];
 		const child = spawn(process.execPath, ["--import", "tsx", DCI_RUN,
 			"--query-file", query, "--workspace", workspace, "--output", output,
-			"--trace", trace, "--mock-script", mock, "--model", "mock", ...runtimeArgs, ...timeoutArgs],
+			"--trace", trace, "--mock-script", mock, "--model", "mock", ...runtimeArgs, ...timeoutArgs, ...deadlineArgs],
 			{ cwd: PI_ROOT, env: environment, stdio: ["ignore", "pipe", "pipe"] });
 		let stdout = "";
 		let stderr = "";
@@ -259,6 +274,22 @@ test("final parsing preserves exact original IDs, including percent signs and su
 	assert.deepEqual(parseFinalJson('<think>reasoning</think>{"ranked_doc_ids":["<think>literal</think>"]}')?.ranked_doc_ids, ["<think>literal</think>"]);
 });
 
+test("final parsing accepts one complete JSON fence and rejects surrounding prose or extra fences", () => {
+	const fenced = "```json\n{\"ranked_doc_ids\":[\"doc\"]}\n```";
+	assert.deepEqual(parseFinalJson(fenced), { ranked_doc_ids: ["doc"], adapter: "json_code_fence" });
+	assert.deepEqual(parseFinalJson(`<think>brief</think>\n${fenced}`), { ranked_doc_ids: ["doc"], adapter: "json_code_fence" });
+	assert.deepEqual(parseFinalJson("```json\r\n{\"top_documents\":[\"doc\"]}\r\n```"), {
+		ranked_doc_ids: ["doc"], adapter: "json_code_fence+top_documents_to_ranked_doc_ids",
+	});
+	for (const text of [
+		`Here is the answer:\n${fenced}`,
+		`${fenced}\nAdditional text`,
+		"```\n{\"ranked_doc_ids\":[\"doc\"]}\n```",
+		"```json\n{\"ranked_doc_ids\":[\"doc\"]}\n```\n```json\n{\"ranked_doc_ids\":[\"doc\"]}\n```",
+		"```json\n{\"ranked_doc_ids\":[\"doc\"],\"extra\":true}\n```",
+	]) assert.equal(parseFinalJson(text), undefined);
+});
+
 test("inspect bridge adapter strips only outer model noise and recognizes pseudo tool calls", () => {
 	const source = '<think>reasoning</think>\n{"ranked_doc_ids":["<think>literal</think>"]}';
 	assert.equal(stripModelNoise(source), '{"ranked_doc_ids":["<think>literal</think>"]}');
@@ -320,6 +351,66 @@ test("only visible nonempty reads create receipts; offsets count Unicode code po
 	} finally {
 		await rm(workspace, { recursive: true, force: true });
 	}
+});
+
+test("Bash preserves stdout and stderr while exposing exit status", async () => {
+	assert.equal(classifyBashResult(1, ""), "nonzero_exit");
+	assert.equal(classifyBashResult(2, ""), "error");
+	assert.equal(classifyBashResult(-1, ""), "error");
+	assert.equal(classifyBashResult(1, "[timeout exceeded; process terminated]"), "terminated");
+
+	const root = await mkdtemp(join(tmpdir(), "dci-bash-result-test-"));
+	try {
+		const workspace = join(root, "workspace");
+		const corpus = join(workspace, "corpus");
+		const scratch = join(root, "scratch");
+		const fakeBwrap = join(root, "fake-bwrap");
+		await mkdir(corpus, { recursive: true });
+		await mkdir(join(scratch, "tmp"), { recursive: true });
+		await writeFile(fakeBwrap, "#!/bin/bash\ncommand=\"${!#}\"\nexec /bin/bash -c \"$command\"\n", "utf8");
+		await chmod(fakeBwrap, 0o755);
+		const evidence = { bodyReadFiles: new Set<string>(), contentSearchCommands: [], readReceipts: [] };
+		const tool = createBashTool({ workspace, corpus, bwrap: fakeBwrap }, scratch, evidence);
+		const result = await tool.execute("bash-result", { command: "printf OUT; printf ERR >&2; exit 1" });
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		assert.match(text, /OUT/);
+		assert.match(text, /STDERR:\nERR/);
+		assert.match(text, /exit_code=1/);
+		assert.match(text, /status=nonzero_exit/);
+		assert.deepEqual(result.details, { exitCode: 1, status: "nonzero_exit", bodyEvidence: false });
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("v2 keeps grep no-match nonfatal and marks real Bash failures without dropping output", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const noMatch = await runV2Mock([
+		{ type: "tool_call", name: "bash", arguments: { command: "grep -q absent /workspace/corpus/doc.md" }, usage: { input: 10, output: 1 } },
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 10, output: 1 } },
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } },
+	]);
+	assert.equal(noMatch.valid_output, true);
+	const noMatchEvent = noMatch.trace?.events?.find((event) => event.type === "tool_execution_end" && event.toolName === "bash");
+	assert.equal(noMatchEvent?.isError, false);
+	const noMatchResult = noMatch.trace?.messages?.find((message) => message.role === "toolResult" && message.toolName === "bash");
+	assert.equal(noMatchResult?.isError, false);
+	assert.match(JSON.stringify(noMatchResult), /status=nonzero_exit/);
+	assert.match(JSON.stringify(noMatchResult), /stdout\/stderr empty/);
+
+	const failure = await runV2Mock([
+		{ type: "tool_call", name: "bash", arguments: { command: "printf OUT; printf ERR >&2; exit 7" }, usage: { input: 10, output: 1 } },
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 10, output: 1 } },
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } },
+	]);
+	assert.equal(failure.valid_output, true);
+	const failureEvent = failure.trace?.events?.find((event) => event.type === "tool_execution_end" && event.toolName === "bash");
+	assert.equal(failureEvent?.isError, true);
+	const failureResult = failure.trace?.messages?.find((message) => message.role === "toolResult" && message.toolName === "bash");
+	assert.equal(failureResult?.isError, true);
+	assert.match(JSON.stringify(failureResult), /OUT/);
+	assert.match(JSON.stringify(failureResult), /STDERR:\\nERR/);
 });
 
 test("bridge sends canonical generation parameters, preserves length stop, and cancels HTTP", async () => {
@@ -471,7 +562,42 @@ test("bridge preserves Inspect cached prompt totals in the assistant usage", asy
 	}
 });
 
-test("explicit totals drive context estimates and cumulative cross-turn budget", async () => {
+test("bridge leaves max_tokens out when unbudgeted generation is unbounded", async () => {
+	let requestBody: Record<string, unknown> | undefined;
+	const server = createServer(async (request, response) => {
+		const chunks: Buffer[] = [];
+		for await (const chunk of request) chunks.push(Buffer.from(chunk));
+		requestBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+		response.setHeader("content-type", "application/json");
+		response.end(JSON.stringify({
+			choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+			usage: { prompt_tokens: 100, completion_tokens: 2048, total_tokens: 2148 },
+		}));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	try {
+		const address = server.address();
+		assert.ok(address && typeof address !== "string");
+		const model: Model<"openai-completions"> = {
+			id: "inspect", name: "inspect", baseUrl: `http://127.0.0.1:${address.port}/v1`, provider: "inspect-bridge", api: "openai-completions",
+			reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 65536, maxTokens: 1024,
+		};
+		const stream = await createBridgeStreamFn({
+			baseUrl: model.baseUrl, apiKey: "test", model: model.id,
+			maxTokens: null, temperature: 0, seed: 0, enableThinking: false,
+		})(model, { messages: [] });
+		const message = await stream.result();
+		assert.equal(message.usage.output, 2048);
+		assert.ok(requestBody);
+		assert.equal(Object.hasOwn(requestBody!, "max_tokens"), false);
+	} finally {
+		server.closeAllConnections();
+		await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+	}
+});
+
+test("explicit totals remain descriptive while trajectory uses only the final request", async () => {
 	const cached = fauxAssistantMessage("cached response");
 	cached.usage = {
 		...cached.usage,
@@ -494,13 +620,20 @@ test("explicit totals drive context estimates and cumulative cross-turn budget",
 			text: JSON.stringify({ ranked_doc_ids: ["doc"] }),
 			usage: { input: 100, output: 1, cacheRead: 19899, total_tokens: 20000 },
 		},
-	], "32000");
-	assert.equal(result.valid_output, false);
-	assert.equal(result.failure?.kind, "token_limit");
+	]);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.failure, null);
 	assert.equal(result.usage_summary?.input_tokens, 31998);
 	assert.equal(result.usage_summary?.output_tokens, 2);
 	assert.equal(result.usage_summary?.total_tokens, 32000);
 	assert.equal(result.usage_summary?.total_model_tokens, 32000);
+	assert.equal(result.trajectory_tokens, 20000);
+	assert.equal(result.trajectory_input_tokens, 19999);
+	assert.equal(result.trajectory_output_tokens, 1);
+	assert.equal(result.trajectory_token_method, "final_request_input_plus_output");
+	assert.equal(result.trajectory_measurement_available, true);
+	assert.deepEqual(result.control_events, []);
+	assert.deepEqual(result.token_checks, []);
 	assert.deepEqual(result.trace?.usage_by_turn?.map((turn) => turn.total_tokens), [12000, 20000]);
 });
 
@@ -588,7 +721,7 @@ test("v2 frozen rootfs runs rootfs tools and preserves read evidence", {
 		{ type: "tool_call", name: "bash", arguments: { command: "rg -q Relevant /workspace/corpus/doc.md && touch /tmp/probe && test -f /scratch/tmp/probe" }, usage: { input: 10, output: 1 } },
 		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 10, output: 1 } },
 		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } },
-	], undefined, "30", runtime);
+	], "30", runtime);
 	assert.equal(result.valid_output, true);
 	assert.deepEqual(result.agent_runtime, runtime.identity);
 	assert.deepEqual(result.trace?.agent_runtime, runtime.identity);
@@ -626,7 +759,7 @@ test("v2 looks ahead through another search, tool growth, final and repair promp
 	assert.equal(rendered.finalReserve, 2 * (5110 + finalBytes + 5120) + 1024 + Buffer.byteLength(`repair ${diagnostic}`));
 });
 
-test("v2 finalizes before an extra search and repairs XML without executing it", {
+test("unbudgeted repairs a natural final without reopening tools", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const result = await runV2Mock([
@@ -634,19 +767,46 @@ test("v2 finalizes before an extra search and repairs XML without executing it",
 		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 13000, output: 1 } },
 		{ type: "final", text: '<tool_call><function=bash><parameter=command>echo unwanted</parameter></function></tool_call>', usage: { input: 14000, output: 100 } },
 		{ type: "final", text: '{"ranked_doc_ids":["doc"]}', usage: { input: 15000, output: 10 } },
-	], "96000");
+	]);
 	assert.equal(result.valid_output, true);
 	assert.equal(result.agent_steps, 4);
 	assert.equal(result.repair_attempts, 1);
-	assert.equal(result.tool_invocations, 2);
+	assert.equal(result.tool_calls, 2);
 	assert.equal(result.trace?.events?.filter((event) => event.type === "tool_execution_start" && event.toolName === "bash").length, 0);
-	const final = result.trace?.control_events?.find((event) => event.action === "finalize");
-	assert.equal(final?.turn, 2);
-	assert.ok(final!.remaining_tokens! > final!.forecast!.finalReserve);
-	assert.ok(final!.remaining_tokens! < final!.forecast!.reserve);
+	assert.deepEqual(result.trace?.control_events, []);
 });
 
-test("v2 requests evidence early and can finalize plus repair inside 32k", {
+test("unbudgeted accepts a fenced final while preserving raw text and adapter metadata", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const raw = "```json\n{\"ranked_doc_ids\":[\"doc\"]}\n```";
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 10, output: 1 } },
+		{ type: "final", text: raw, usage: { input: 10, output: 1 } },
+	]);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.raw_final_text, raw);
+	assert.equal(result.final_output_adapter, "json_code_fence");
+	assert.equal(result.repair_attempts, 0);
+});
+
+test("unbudgeted treats a length-stopped assistant as a hard failure without repair", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const raw = '{"ranked_doc_ids":["doc"]';
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 10, output: 1 } },
+		{ type: "final", text: raw, stopReason: "length", usage: { input: 10, output: 1 } },
+	]);
+	assert.equal(result.valid_output, false);
+	assert.equal(result.failure?.kind, "agent_error");
+	assert.match(result.failure?.message ?? "", /stop_reason=length/);
+	assert.equal(result.raw_final_text, raw);
+	assert.equal(result.repair_attempts, 0);
+	assert.equal(result.trace?.messages?.some((message) => message.role === "assistant" && message.stopReason === "length"), true);
+});
+
+test("unbudgeted does not force read or final control prompts before repair", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const result = await runV2Mock([
@@ -654,78 +814,78 @@ test("v2 requests evidence early and can finalize plus repair inside 32k", {
 		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 3000, output: 10 } },
 		{ type: "final", text: "not-json", usage: { input: 4000, output: 10 } },
 		{ type: "final", text: '{"ranked_doc_ids":["doc"]}', usage: { input: 5000, output: 10 } },
-	], "32000");
+	]);
 	assert.equal(result.valid_output, true);
 	assert.equal(result.repair_attempts, 1);
 	assert.equal(result.usage_summary?.total_model_tokens, 14040);
-	assert.deepEqual(result.trace?.control_events?.map((event) => [event.action, event.turn]), [["require_read", 1], ["finalize", 2]]);
+	assert.deepEqual(result.trace?.control_events, []);
 });
 
-test("v2 does not count a repair blocked by the pre-dispatch token guard", {
+test("unbudgeted repair is attempted without a cumulative token guard", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const result = await runV2Mock([
 		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 12000, output: 1 } },
 		{ type: "final", text: "not-json", usage: { input: 10000, output: 100 } },
-	], "32000");
+	]);
 	assert.equal(result.valid_output, false);
-	assert.equal(result.failure?.kind, "token_limit");
+	assert.equal(result.failure?.kind, "agent_error");
 	assert.equal(result.agent_steps, 2);
-	assert.equal(result.repair_attempts, 0);
-	assert.deepEqual(result.repair_reasons, []);
+	assert.equal(result.repair_attempts, 1);
+	assert.equal(result.token_checks?.length, 0);
 });
 
-test("v2 stops after twelve search assistant turns and preserves a final turn", {
+test("unbudgeted continues past twelve search turns", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const steps: MockStep[] = [];
-	for (let offset = 0; offset < 12; offset++) {
+	for (let offset = 0; offset < 13; offset++) {
 		steps.push({ type: "tool_call", name: "read", arguments: { path: "doc.md", offset, limit: 4 }, usage: { input: 10, output: 1 } });
 	}
 	steps.push({ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } });
 	const result = await runV2Mock(steps);
 	assert.equal(result.valid_output, true);
-	assert.equal(result.search_turns, 12);
-	assert.equal(result.tool_invocations, 12);
-	assert.equal(result.agent_steps, 13);
+	assert.equal(result.search_turns, undefined);
+	assert.equal(result.tool_invocations, undefined);
+	assert.equal(result.agent_steps, 14);
 	assert.equal(result.repair_attempts, 0);
+	assert.deepEqual(result.control_events, []);
 });
 
-test("v2 accepts an unlimited sample timeout and records no wall-clock remainder", {
+test("unbudgeted records the fixed sample timeout and has no control countdown", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const steps: MockStep[] = [];
-	for (let offset = 0; offset < 12; offset++) {
+	for (let offset = 0; offset < 13; offset++) {
 		steps.push({ type: "tool_call", name: "read", arguments: { path: "doc.md", offset, limit: 4 }, usage: { input: 10, output: 1 } });
 	}
 	steps.push({ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } });
-	for (const timeoutSeconds of [null, "none", "null"] as const) {
-		const result = await runV2Mock(steps, undefined, timeoutSeconds);
-		assert.equal(result.valid_output, true);
-		assert.equal(result.contract?.sample_timeout_seconds, null);
-		const controlEvents = result.trace?.control_events ?? [];
-		assert.ok(controlEvents.length > 0);
-		assert.ok(controlEvents.every((event) => event.remaining_seconds === null));
-	}
+	const result = await runV2Mock(steps);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.contract?.sample_timeout_seconds, 30);
+	assert.equal(result.execution_policy?.sample_timeout_seconds, 3600);
+	assert.deepEqual(result.trace?.control_events, []);
 });
 
-test("v2 caps parallel tool arrays before executing an extra call", {
+test("unbudgeted executes more than twenty-four tool calls and separates cumulative usage from trajectory", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
-	const calls = Array.from({ length: 25 }, (_, index) => ({
-		name: "bash", id: `bash-${index}`, arguments: { command: "true" },
-	}));
-	const result = await runV2Mock([
-		{ type: "tool_calls", calls, usage: { input: 10, output: 1 } },
-	]);
-	assert.equal(result.valid_output, false);
-	assert.equal(result.failure?.kind, "tool_failure");
-	assert.equal(result.tool_invocations, 24);
-	assert.equal(result.tool_calls, 24);
-	assert.equal(result.search_turns, 1);
-	const executedBash = result.trace?.events?.filter((event) =>
-		event.type === "tool_execution_end" && event.toolName === "bash" && event.isError === false).length ?? 0;
-	assert.equal(executedBash, 24);
+	const steps: MockStep[] = [];
+	for (let index = 0; index < 26; index++) {
+		steps.push({ type: "tool_call", name: "read", arguments: { path: "doc.md", offset: index, limit: 4 }, usage: { input: 40000, output: 1 } });
+	}
+	steps.push({ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 41000, output: 1 } });
+	const result = await runV2Mock(steps);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.failure, null);
+	assert.equal(result.tool_calls, 26);
+	assert.equal(result.agent_steps, 27);
+	assert.equal(result.search_turns, undefined);
+	assert.equal(result.tool_invocations, undefined);
+	assert.ok((result.usage_summary?.total_model_tokens as number) > 1_000_000);
+	assert.equal(result.trajectory_tokens, 41001);
+	assert.ok((result.trajectory_tokens as number) < 1_000_000);
+	assert.equal(result.trajectory_token_method, "final_request_input_plus_output");
 });
 
 test("v2 reports monotonic sandbox and bash stage timing", {
@@ -736,7 +896,7 @@ test("v2 reports monotonic sandbox and bash stage timing", {
 		{ type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 10, output: 1 } },
 		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 10, output: 1 } },
 		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } },
-	], "96000");
+	]);
 	assert.equal(result.valid_output, true);
 	const timing = result.stage_timing;
 	assert.ok(timing);
@@ -748,7 +908,7 @@ test("v2 reports monotonic sandbox and bash stage timing", {
 	assert.deepEqual(result.trace?.stage_timing, timing);
 });
 
-test("v2 required read consumes one of twelve search turns before finalization", {
+test("unbudgeted does not require a read control phase after search turns", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const steps: MockStep[] = [];
@@ -760,13 +920,13 @@ test("v2 required read consumes one of twelve search turns before finalization",
 		steps.push({ type: "tool_call", name: "bash", arguments: { command: `true # post-read-${index}` }, usage: { input: 10, output: 1 } });
 	}
 	steps.push({ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } });
-	// Leave enough budget to exercise the turn cap rather than early budget finalization.
-	const result = await runV2Mock(steps, "96000");
+	const result = await runV2Mock(steps);
 	assert.equal(result.valid_output, true);
-	assert.equal(result.search_turns, 12);
-	assert.equal(result.tool_invocations, 12);
+	assert.equal(result.search_turns, undefined);
+	assert.equal(result.tool_invocations, undefined);
 	assert.equal(result.agent_steps, 13);
 	assert.equal(result.repair_attempts, 0);
+	assert.deepEqual(result.control_events, []);
 });
 
 test("v2 permits exactly one final repair after a completed read phase", {
@@ -780,10 +940,10 @@ test("v2 permits exactly one final repair after a completed read phase", {
 	]);
 	assert.equal(result.valid_output, true);
 	assert.equal(result.repair_attempts, 1);
-	assert.equal(result.tool_invocations, 3);
+	assert.equal(result.tool_calls, 3);
 });
 
-test("v2 cannot accept a final answer without nonempty read evidence", {
+test("unbudgeted keeps tools disabled during the only repair without evidence", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const steps: MockStep[] = Array.from({ length: 6 }, () => ({
@@ -793,30 +953,106 @@ test("v2 cannot accept a final answer without nonempty read evidence", {
 	steps.push({ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } });
 	const result = await runV2Mock(steps);
 	assert.equal(result.valid_output, false);
-	assert.equal(result.failure?.kind, "tool_failure");
-	assert.equal(result.repair_attempts, 0);
+	assert.equal(result.failure?.kind, "invalid_json");
+	assert.equal(result.repair_attempts, 1);
+	assert.equal(result.tool_calls, 6);
 });
 
-test("v2 reports a cumulative token overrun before final acceptance", {
+test("unbudgeted accepts cumulative usage beyond the old 64k limit", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const result = await runV2Mock([
 		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 64000, output: 1 } },
 		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 1, output: 1 } },
 	]);
-	assert.equal(result.valid_output, false);
-	assert.equal(result.failure?.kind, "token_limit");
+	assert.equal(result.valid_output, true);
+	assert.equal(result.failure, null);
+	assert.ok((result.usage_summary?.total_model_tokens as number) > 64000);
+	assert.equal(result.trajectory_tokens, 2);
+	assert.equal(result.trajectory_token_method, "final_request_input_plus_output");
 });
 
-test("v2 refuses finalization when one unexpectedly expensive read exhausts the budget", {
+test("unbudgeted does not reject an unexpectedly expensive read below trajectory cap", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
 	const result = await runV2Mock([
 		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 27000, output: 1 } },
 		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } },
-	], "32000");
+	]);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.failure, null);
+	assert.equal(result.agent_steps, 2);
+	assert.equal(result.repair_attempts, 0);
+});
+
+test("unbudgeted fails at the one-million-token trajectory guard without finalization", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 1_000_000, output: 0 } },
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } },
+	]);
 	assert.equal(result.valid_output, false);
 	assert.equal(result.failure?.kind, "token_limit");
+	assert.equal(result.failure_reason, "final provider request input/output tokens reached trajectory limit 1000000");
 	assert.equal(result.agent_steps, 1);
+	assert.equal(result.usage_summary?.total_model_tokens, 1_000_000);
+	assert.equal(result.trajectory_tokens, null);
+	assert.equal(result.trajectory_input_tokens, null);
+	assert.equal(result.trajectory_output_tokens, null);
+	assert.equal(result.trajectory_token_method, null);
+	assert.equal(result.trajectory_measurement_available, false);
+	assert.equal(result.trace?.trajectory_tokens, null);
+	assert.equal(result.trace?.trajectory_token_method, null);
+	assert.equal(result.trace?.trajectory_measurement_available, false);
 	assert.equal(result.repair_attempts, 0);
+	assert.equal(result.trace?.messages?.filter((message) => message.role === "assistant").length, 1);
+});
+
+test("unbudgeted records timeout as a hard failure without asking the model to finalize", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } },
+	], "30", undefined, Date.now() - 1);
+	assert.equal(result.valid_output, false);
+	assert.equal(result.failure?.kind, "timeout");
+	assert.equal(result.agent_steps, 0);
+	assert.equal(result.repair_attempts, 0);
+	assert.equal(result.trace?.messages?.filter((message) => message.role === "assistant").length, 0);
+});
+
+test("unbudgeted accepts a legal answer when one request lacks usage and reports measurement availability", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" } },
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 70000, output: 2048 } },
+	]);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.failure, null);
+	assert.equal(result.usage_summary?.available, false);
+	assert.equal(result.usage_summary?.total_model_tokens, null);
+	assert.equal(result.trajectory_tokens, 72048);
+	assert.equal(result.trajectory_input_tokens, 70000);
+	assert.equal(result.trajectory_output_tokens, 2048);
+	assert.equal(result.trajectory_token_method, "final_request_input_plus_output");
+	assert.equal(result.trajectory_measurement_available, true);
+});
+
+test("unbudgeted leaves trajectory measurement null when the final request usage is missing", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 100, output: 1 } },
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }) },
+	]);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.failure, null);
+	assert.equal(result.usage_summary?.available, false);
+	assert.equal(result.trajectory_tokens, null);
+	assert.equal(result.trajectory_input_tokens, null);
+	assert.equal(result.trajectory_output_tokens, null);
+	assert.equal(result.trajectory_token_method, null);
+	assert.equal(result.trajectory_measurement_available, false);
 });

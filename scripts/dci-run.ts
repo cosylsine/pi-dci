@@ -25,7 +25,6 @@ import {
 	availableUsage,
 	createBridgeStreamFn,
 	emptyUsage,
-	parseAdaptedJson,
 	parseUsage,
 	stripModelNoise,
 	unavailableUsage,
@@ -64,22 +63,29 @@ type BudgetControlPolicy = {
 	final_repair_prompt: string;
 };
 
+type ExecutionPolicy = {
+	mode: "unbudgeted";
+	max_trajectory_tokens: number;
+	sample_timeout_seconds: number;
+};
+
 type CandidatePoolPolicy = {
 	schema_version: string;
 	profile: string;
 	tier: string;
 	capacity: number;
-	max_total_model_tokens: number;
-	reserve_tokens: number;
+	max_total_model_tokens: number | null;
+	reserve_tokens?: number;
 	context_window: number;
-	max_model_output_tokens: number;
-	max_final_output_tokens: number;
+	max_model_output_tokens: number | null;
+	max_final_output_tokens: number | null;
 	sample_timeout_seconds: number | null;
 	max_search_turns?: number;
 	max_tool_invocations?: number;
 	max_final_repair_turns?: number;
-	max_agent_steps?: number;
+	max_agent_steps?: number | null;
 	tool_result_max_bytes?: number;
+	execution_policy?: ExecutionPolicy;
 	id_policy: Record<string, unknown>;
 	retriever: Record<string, unknown>;
 };
@@ -90,30 +96,33 @@ type CanonicalContract = {
 	protocol_profile?: string;
 	candidate_pool?: CandidatePoolPolicy;
 	budget_control?: BudgetControlPolicy;
+	execution_policy?: ExecutionPolicy;
 	search_policy?: { version: string; ripgrep_config: string; prompt: string };
-	context_policy?: { max_total_model_tokens: number; context_window?: number; [key: string]: unknown };
+	context_policy?: { max_total_model_tokens?: number | null; context_window?: number; [key: string]: unknown };
 	pi_final_result_version: string;
 	trajectory_schema_version: string;
 	top_k: number;
-	max_agent_steps: number;
+	max_agent_steps: number | null;
 	max_final_repair_turns: number;
 	sample_timeout_seconds: number | null;
 	tool_result_max_bytes: number;
 	max_scratch_bytes: number;
-	max_total_model_tokens: number;
-	max_final_output_tokens: number;
-	max_model_output_tokens: number;
-	generation_config: { temperature: number; max_tokens: number; seed: number; enable_thinking: boolean };
+	max_total_model_tokens: number | null;
+	max_final_output_tokens: number | null;
+	max_model_output_tokens: number | null;
+	generation_config: { temperature: number; max_tokens: number | null; seed: number; enable_thinking: boolean };
 	max_corpus_document_bytes: number;
 	tool_allowlist: string[];
 	tool_definitions: CanonicalToolDefinition[];
 	failure_kinds: string[];
 	final_answer_schema: Record<string, unknown>;
+	termination_condition?: Record<string, unknown>;
 	system_prompt: string;
 	query_prompt_template: string;
 	task_instruction_template: string;
 	repair_prompt_template: string;
 	document_id_policy?: Record<string, unknown>;
+	tool_output_policy?: Record<string, unknown>;
 };
 
 type DocumentPoolConfig = {
@@ -124,6 +133,7 @@ type DocumentPoolConfig = {
 	prompt_policy: Record<string, string>;
 	profiles: Record<string, { tier: string }>;
 	tiers: Record<string, Record<string, unknown>>;
+	execution_policy?: ExecutionPolicy;
 };
 
 function positiveDocumentPoolInt(value: unknown, field: string): number {
@@ -170,8 +180,9 @@ function rewriteDocumentIdPrompt(prompt: string, example: string): string {
 
 function resolveDocumentPool(profileName: string, tierReference: string): {
 	candidatePool: CandidatePoolPolicy;
-	budgetControl: Pick<BudgetControlPolicy, "reserve_tokens" | "initial_prompt" | "final_prompt" | "final_repair_prompt">;
+	budgetControl?: Pick<BudgetControlPolicy, "reserve_tokens" | "initial_prompt" | "final_prompt" | "final_repair_prompt">;
 	idPromptExample: string;
+	repairPromptTemplate?: string;
 } {
 	const isV2 = profileName === "lite" || profileName === "full" || profileName.startsWith("document-pool-v2-") ||
 		tierReference === "lite" || tierReference === "full" || tierReference.startsWith("document-pool-v2-");
@@ -187,20 +198,33 @@ function resolveDocumentPool(profileName: string, tierReference: string): {
 	}
 	const tier = config.tiers[profile.tier];
 	if (!tier) throw new Error(`Missing document pool tier: ${profile.tier}`);
+	const unbudgeted = isV2 && config.execution_policy?.mode === "unbudgeted";
 	const capacity = positiveDocumentPoolInt(tier.capacity, `${profile.tier}.capacity`);
-	let maxTotal = positiveDocumentPoolInt(tier.max_total_model_tokens, `${profile.tier}.max_total_model_tokens`);
+	let maxTotal: number | null;
+	if (unbudgeted) {
+		if (tier.max_total_model_tokens !== null) throw new Error("Unbudgeted document pools must not declare a cumulative token limit");
+		maxTotal = null;
+	} else {
+		maxTotal = positiveDocumentPoolInt(tier.max_total_model_tokens, `${profile.tier}.max_total_model_tokens`);
+	}
 	const rawTokenBudget = process.env.DCI_DOCUMENT_TOKEN_BUDGET;
 	if (isV2) {
-		if (rawTokenBudget !== undefined && !["32000", "64000", "96000"].includes(rawTokenBudget)) {
-			throw new Error("DCI_DOCUMENT_TOKEN_BUDGET must be one of 32000, 64000, or 96000");
+		if (unbudgeted) {
+			if (rawTokenBudget !== undefined) throw new Error("DCI_DOCUMENT_TOKEN_BUDGET was removed for unbudgeted document evaluation");
+		} else {
+			if (rawTokenBudget !== undefined && !["32000", "64000", "96000"].includes(rawTokenBudget)) {
+				throw new Error("DCI_DOCUMENT_TOKEN_BUDGET must be one of 32000, 64000, or 96000");
+			}
+			maxTotal = rawTokenBudget === undefined ? maxTotal : Number(rawTokenBudget);
 		}
-		maxTotal = rawTokenBudget === undefined ? maxTotal : Number(rawTokenBudget);
 	} else if (rawTokenBudget !== undefined) {
 		throw new Error("DCI_DOCUMENT_TOKEN_BUDGET is only valid for document-pool-v2 profiles");
 	}
 	const reserveRaw = tier.reserve_tokens;
-	let reserve: number;
-	if (isV2) {
+	let reserve: number | undefined;
+	if (unbudgeted) {
+		if (reserveRaw !== undefined) throw new Error("Unbudgeted document pools must not declare reserve_tokens");
+	} else if (isV2) {
 		if (typeof reserveRaw !== "number" || !Number.isSafeInteger(reserveRaw) || reserveRaw < 0) {
 			throw new Error(`Document pool ${profile.tier} reserve must be a non-negative integer`);
 		}
@@ -209,23 +233,28 @@ function resolveDocumentPool(profileName: string, tierReference: string): {
 		reserve = positiveDocumentPoolInt(reserveRaw, `${profile.tier}.reserve_tokens`);
 	}
 	const contextWindow = positiveDocumentPoolInt(tier.context_window, `${profile.tier}.context_window`);
-	const maxModelOutput = positiveDocumentPoolInt(tier.max_model_output_tokens, `${profile.tier}.max_model_output_tokens`);
-	const maxFinalOutput = positiveDocumentPoolInt(tier.max_final_output_tokens, `${profile.tier}.max_final_output_tokens`);
-	const timeout = isV2 && tier.sample_timeout_seconds === null
+	const maxModelOutput = unbudgeted && tier.max_model_output_tokens === null ? null :
+		positiveDocumentPoolInt(tier.max_model_output_tokens, `${profile.tier}.max_model_output_tokens`);
+	const maxFinalOutput = unbudgeted && tier.max_final_output_tokens === null ? null :
+		positiveDocumentPoolInt(tier.max_final_output_tokens, `${profile.tier}.max_final_output_tokens`);
+	const timeout = tier.sample_timeout_seconds === null
 		? null
 		: positiveDocumentPoolInt(tier.sample_timeout_seconds, `${profile.tier}.sample_timeout_seconds`);
-	if (contextWindow !== 65536 || maxModelOutput !== 1024 || maxFinalOutput !== 1024 || timeout !== (isV2 ? null : 600)) {
+	const expectedTimeout = unbudgeted ? config.execution_policy?.sample_timeout_seconds : isV2 ? null : 600;
+	if (contextWindow !== 65536 || (!unbudgeted && (maxModelOutput !== 1024 || maxFinalOutput !== 1024)) || timeout !== expectedTimeout) {
 		throw new Error("Document pool limits changed outside the candidate-pool budget contract");
 	}
-	const maxSearchTurns = isV2 ? positiveDocumentPoolInt(tier.max_search_turns, `${profile.tier}.max_search_turns`) : undefined;
-	const maxToolInvocations = isV2 ? positiveDocumentPoolInt(tier.max_tool_invocations, `${profile.tier}.max_tool_invocations`) : undefined;
+	const maxSearchTurns = isV2 && !unbudgeted ? positiveDocumentPoolInt(tier.max_search_turns, `${profile.tier}.max_search_turns`) : undefined;
+	const maxToolInvocations = isV2 && !unbudgeted ? positiveDocumentPoolInt(tier.max_tool_invocations, `${profile.tier}.max_tool_invocations`) : undefined;
 	const maxFinalRepairTurns = isV2 ? positiveDocumentPoolInt(tier.max_final_repair_turns, `${profile.tier}.max_final_repair_turns`) : undefined;
-	const maxAgentSteps = isV2 ? positiveDocumentPoolInt(tier.max_agent_steps, `${profile.tier}.max_agent_steps`) : undefined;
+	const maxAgentSteps = isV2
+		? unbudgeted && tier.max_agent_steps === null ? null : positiveDocumentPoolInt(tier.max_agent_steps, `${profile.tier}.max_agent_steps`)
+		: undefined;
 	const toolResultMaxBytes = isV2 ? positiveDocumentPoolInt(tier.tool_result_max_bytes, `${profile.tier}.tool_result_max_bytes`) : undefined;
-	if (isV2 && (maxSearchTurns !== 12 || maxToolInvocations !== 24 || maxFinalRepairTurns !== 1 || maxAgentSteps !== 14 || toolResultMaxBytes !== 8192)) {
+	if (isV2 && !unbudgeted && (maxSearchTurns !== 12 || maxToolInvocations !== 24 || maxFinalRepairTurns !== 1 || maxAgentSteps !== 14 || toolResultMaxBytes !== 8192)) {
 		throw new Error("Document pool v2 controls changed outside the candidate-pool budget contract");
 	}
-	if (reserve > maxTotal) throw new Error(`Document pool ${profile.tier} reserve exceeds total budget`);
+	if (reserve !== undefined && maxTotal !== null && reserve > maxTotal) throw new Error(`Document pool ${profile.tier} reserve exceeds total budget`);
 	const idPolicy = config.id_policy;
 	if (idPolicy.version !== "short-document-id-v1") {
 		throw new Error("Document pool id_policy must declare short document aliases");
@@ -233,12 +262,22 @@ function resolveDocumentPool(profileName: string, tierReference: string): {
 	const idPromptExample = requiredDocumentPoolString(idPolicy.filename_to_id_example, "id_policy.filename_to_id_example");
 	if (idPromptExample !== "d000001.md -> d000001") throw new Error("Document pool short ID example is invalid");
 	const promptPolicy = config.prompt_policy;
-	const initialTemplate = requiredDocumentPoolString(promptPolicy.initial_prompt_template, "prompt_policy.initial_prompt_template");
-	const finalPrompt = requiredDocumentPoolString(promptPolicy.final_prompt, "prompt_policy.final_prompt");
 	const finalRepairPrompt = requiredDocumentPoolString(promptPolicy.final_repair_prompt, "prompt_policy.final_repair_prompt");
-	if (!initialTemplate.includes("{max_total_model_tokens}") ||
-		!finalPrompt.includes(idPromptExample) || !finalRepairPrompt.includes(idPromptExample)) {
-		throw new Error("Document pool prompts do not match the short ID and budget policy");
+	let budgetControl: Pick<BudgetControlPolicy, "reserve_tokens" | "initial_prompt" | "final_prompt" | "final_repair_prompt"> | undefined;
+	if (unbudgeted) {
+		if (!finalRepairPrompt.includes(idPromptExample)) throw new Error("Document pool repair prompt does not match the short ID policy");
+	} else {
+		const initialTemplate = requiredDocumentPoolString(promptPolicy.initial_prompt_template, "prompt_policy.initial_prompt_template");
+		const finalPrompt = requiredDocumentPoolString(promptPolicy.final_prompt, "prompt_policy.final_prompt");
+		if (!initialTemplate.includes("{max_total_model_tokens}") || !finalPrompt.includes(idPromptExample) || !finalRepairPrompt.includes(idPromptExample)) {
+			throw new Error("Document pool prompts do not match the short ID and budget policy");
+		}
+		budgetControl = {
+			reserve_tokens: reserve!,
+			initial_prompt: initialTemplate.replace("{max_total_model_tokens}", String(maxTotal)),
+			final_prompt: finalPrompt,
+			final_repair_prompt: finalRepairPrompt,
+		};
 	}
 	const resolvedProfile = isV2 ? `document-pool-v2-${profile.tier}` : profileName;
 	return {
@@ -248,28 +287,25 @@ function resolveDocumentPool(profileName: string, tierReference: string): {
 			tier: profile.tier,
 			capacity,
 			max_total_model_tokens: maxTotal,
-			reserve_tokens: reserve,
+			...(reserve !== undefined ? { reserve_tokens: reserve } : {}),
 			context_window: contextWindow,
 			max_model_output_tokens: maxModelOutput,
 			max_final_output_tokens: maxFinalOutput,
 			sample_timeout_seconds: timeout,
 			...(isV2 ? {
-				max_search_turns: maxSearchTurns,
-				max_tool_invocations: maxToolInvocations,
+				...(maxSearchTurns !== undefined ? { max_search_turns: maxSearchTurns } : {}),
+				...(maxToolInvocations !== undefined ? { max_tool_invocations: maxToolInvocations } : {}),
 				max_final_repair_turns: maxFinalRepairTurns,
 				max_agent_steps: maxAgentSteps,
 				tool_result_max_bytes: toolResultMaxBytes,
 			} : {}),
+			...(unbudgeted ? { execution_policy: config.execution_policy } : {}),
 			id_policy: config.id_policy,
 			retriever: config.retriever,
 		},
-		budgetControl: {
-			reserve_tokens: reserve,
-			initial_prompt: initialTemplate.replace("{max_total_model_tokens}", String(maxTotal)),
-			final_prompt: finalPrompt,
-			final_repair_prompt: finalRepairPrompt,
-		},
+		...(budgetControl ? { budgetControl } : {}),
 		idPromptExample,
+		...(unbudgeted ? { repairPromptTemplate: finalRepairPrompt } : {}),
 	};
 }
 
@@ -314,13 +350,28 @@ if (EVALUATION_TRACK === "document" && PROTOCOL_PROFILE !== "v3") {
 	}
 	if (profile.candidate_pool) {
 		const resolved = resolveDocumentPool(PROTOCOL_PROFILE, profile.candidate_pool);
-		if (!DEFAULT_CONTRACT.budget_control) throw new Error("Candidate-pool profiles require budget_control");
 		if (!DEFAULT_CONTRACT.context_policy) throw new Error("Candidate-pool profiles require context_policy");
+		const unbudgeted = resolved.candidatePool.execution_policy?.mode === "unbudgeted";
+		if (!unbudgeted && !DEFAULT_CONTRACT.budget_control) throw new Error("Candidate-pool profiles require budget_control");
 		DEFAULT_CONTRACT.candidate_pool = resolved.candidatePool;
 		DEFAULT_CONTRACT.max_total_model_tokens = resolved.candidatePool.max_total_model_tokens;
-		DEFAULT_CONTRACT.context_policy.max_total_model_tokens = resolved.candidatePool.max_total_model_tokens;
 		DEFAULT_CONTRACT.context_policy.context_window = resolved.candidatePool.context_window;
-		Object.assign(DEFAULT_CONTRACT.budget_control, resolved.budgetControl);
+		if (unbudgeted) {
+			delete DEFAULT_CONTRACT.budget_control;
+			DEFAULT_CONTRACT.execution_policy = resolved.candidatePool.execution_policy;
+			delete DEFAULT_CONTRACT.context_policy.max_total_model_tokens;
+			delete DEFAULT_CONTRACT.context_policy.cumulative_limit_semantics;
+			DEFAULT_CONTRACT.context_policy.trajectory_token_method = "final_request_input_plus_output";
+			DEFAULT_CONTRACT.context_policy.usage_accounting = "provider usage is reporting and billing only; replayed history is not a trajectory budget";
+			DEFAULT_CONTRACT.termination_condition = {
+				success: "first valid final JSON containing existing corpus IDs after a nonempty read receipt",
+				failure: "trajectory safety limit, sample timeout, context overflow, tool or model failure, or invalid final after one repair; no forced finalization",
+			};
+			DEFAULT_CONTRACT.repair_prompt_template = resolved.repairPromptTemplate!;
+		} else {
+			DEFAULT_CONTRACT.context_policy.max_total_model_tokens = resolved.candidatePool.max_total_model_tokens;
+			Object.assign(DEFAULT_CONTRACT.budget_control!, resolved.budgetControl!);
+		}
 		if (resolved.candidatePool.schema_version === "document-pool-v2") {
 			DEFAULT_CONTRACT.max_agent_steps = resolved.candidatePool.max_agent_steps!;
 			DEFAULT_CONTRACT.max_final_repair_turns = resolved.candidatePool.max_final_repair_turns!;
@@ -328,16 +379,20 @@ if (EVALUATION_TRACK === "document" && PROTOCOL_PROFILE !== "v3") {
 			DEFAULT_CONTRACT.tool_result_max_bytes = resolved.candidatePool.tool_result_max_bytes!;
 			DEFAULT_CONTRACT.max_model_output_tokens = resolved.candidatePool.max_model_output_tokens;
 			DEFAULT_CONTRACT.max_final_output_tokens = resolved.candidatePool.max_final_output_tokens;
+			DEFAULT_CONTRACT.generation_config.max_tokens = resolved.candidatePool.max_model_output_tokens;
 			if (DEFAULT_CONTRACT.context_policy) {
 				DEFAULT_CONTRACT.context_policy.max_model_output_tokens = resolved.candidatePool.max_model_output_tokens;
 				DEFAULT_CONTRACT.context_policy.max_final_output_tokens = resolved.candidatePool.max_final_output_tokens;
 			}
-			Object.assign(DEFAULT_CONTRACT.budget_control, {
+			if (!unbudgeted) Object.assign(DEFAULT_CONTRACT.budget_control!, {
 				max_search_turns: resolved.candidatePool.max_search_turns,
 				max_tool_invocations: resolved.candidatePool.max_tool_invocations,
 				max_final_repair_turns: resolved.candidatePool.max_final_repair_turns,
 				max_agent_steps: resolved.candidatePool.max_agent_steps,
 			});
+			if (DEFAULT_CONTRACT.tool_output_policy) {
+				DEFAULT_CONTRACT.tool_output_policy.max_bytes_including_status_and_marker = resolved.candidatePool.tool_result_max_bytes;
+			}
 			for (const tool of DEFAULT_CONTRACT.tool_definitions) {
 				tool.result_max_bytes = resolved.candidatePool.tool_result_max_bytes!;
 				tool.description = tool.description.replaceAll("20000 UTF-8 bytes", `${resolved.candidatePool.tool_result_max_bytes} UTF-8 bytes`);
@@ -349,9 +404,9 @@ if (EVALUATION_TRACK === "document" && PROTOCOL_PROFILE !== "v3") {
 		for (const tool of DEFAULT_CONTRACT.tool_definitions) {
 			tool.description = rewriteDocumentIdPrompt(tool.description, resolved.idPromptExample);
 		}
-		for (const key of ["initial_prompt", "loop_prompt", "read_prompt", "resume_prompt", "final_prompt", "final_repair_prompt"] as const) {
-			DEFAULT_CONTRACT.budget_control[key] = rewriteDocumentIdPrompt(
-				DEFAULT_CONTRACT.budget_control[key], resolved.idPromptExample,
+		if (!unbudgeted) for (const key of ["initial_prompt", "loop_prompt", "read_prompt", "resume_prompt", "final_prompt", "final_repair_prompt"] as const) {
+			DEFAULT_CONTRACT.budget_control![key] = rewriteDocumentIdPrompt(
+				DEFAULT_CONTRACT.budget_control![key], resolved.idPromptExample,
 			);
 		}
 		if (DEFAULT_CONTRACT.document_id_policy) {
@@ -361,6 +416,8 @@ if (EVALUATION_TRACK === "document" && PROTOCOL_PROFILE !== "v3") {
 		}
 	}
 }
+const EXECUTION_POLICY = DEFAULT_CONTRACT.execution_policy;
+const IS_UNBUDGETED = EXECUTION_POLICY?.mode === "unbudgeted";
 export const CONTRACT_SHA256 = createHash("sha256").update(JSON.stringify(sortJsonKeys(DEFAULT_CONTRACT))).digest("hex");
 if (process.env.DCI_PROTOCOL_CONTRACT_SHA256 && process.env.DCI_PROTOCOL_CONTRACT_SHA256 !== CONTRACT_SHA256) {
 	throw new Error("Python/Pi protocol contract hash mismatch");
@@ -388,7 +445,7 @@ type Args = {
 	openaiBaseUrl: string;
 	openaiApiKey: string;
 	model: string;
-	maxAgentSteps: number;
+	maxAgentSteps: number | null;
 	contextWindow: number;
 	timeoutSeconds: number | null;
 	deadlineAtMs?: number;
@@ -398,7 +455,7 @@ type Args = {
 type MockStep =
 	| { type: "tool_call"; name: string; arguments: Record<string, unknown>; id?: string; usage?: MockUsage }
 	| { type: "tool_calls"; calls: Array<{ name: string; arguments: Record<string, unknown>; id?: string }>; usage?: MockUsage }
-	| { type: "final"; text: string; usage?: MockUsage };
+	| { type: "final"; text: string; usage?: MockUsage; stopReason?: "stop" | "length" };
 
 type MockUsage = {
 	input?: number;
@@ -463,6 +520,44 @@ function readMessageUsage(message: AssistantMessage): ReturnType<typeof parseUsa
 	}
 	const parsed = parseUsage(message.usage);
 	return { available: parsed.available, value: parsed.value };
+}
+
+type TrajectoryMeasurement = {
+	trajectory_tokens: number | null;
+	trajectory_input_tokens: number | null;
+	trajectory_output_tokens: number | null;
+	trajectory_token_method: "final_request_input_plus_output" | null;
+	trajectory_measurement_available: boolean;
+};
+
+function trajectoryMeasurement(messages: readonly Message[]): TrajectoryMeasurement {
+	const last = messages.at(-1);
+	if (!last || last.role !== "assistant") {
+		return {
+			trajectory_tokens: null,
+			trajectory_input_tokens: null,
+			trajectory_output_tokens: null,
+			trajectory_token_method: null,
+			trajectory_measurement_available: false,
+		};
+	}
+	const usage = readMessageUsage(last);
+	if (!usage.available) {
+		return {
+			trajectory_tokens: null,
+			trajectory_input_tokens: null,
+			trajectory_output_tokens: null,
+			trajectory_token_method: null,
+			trajectory_measurement_available: false,
+		};
+	}
+	return {
+		trajectory_tokens: usage.value.input + usage.value.output,
+		trajectory_input_tokens: usage.value.input,
+		trajectory_output_tokens: usage.value.output,
+		trajectory_token_method: "final_request_input_plus_output",
+		trajectory_measurement_available: true,
+	};
 }
 
 function usageSummary(messages: readonly Message[], totalModelTokens: number): UsageSummary {
@@ -574,15 +669,44 @@ function parseArgs(argv: string[]): Args {
 	if (EVALUATION_TRACK !== "code" && values.has("code-files")) throw new Error("--code-files requires code evaluation");
 	const timeoutSeconds = parseTimeoutSeconds(
 		values.get("timeout-seconds"),
-		DEFAULT_CONTRACT.sample_timeout_seconds,
-		DEFAULT_CONTRACT.candidate_pool?.schema_version === "document-pool-v2",
+		EXECUTION_POLICY?.sample_timeout_seconds ?? DEFAULT_CONTRACT.sample_timeout_seconds,
+		DEFAULT_CONTRACT.candidate_pool?.sample_timeout_seconds === null,
 	);
+	if (EXECUTION_POLICY && timeoutSeconds !== null && timeoutSeconds > EXECUTION_POLICY.sample_timeout_seconds) {
+		throw new Error(`--timeout-seconds cannot exceed the contract limit ${EXECUTION_POLICY.sample_timeout_seconds}`);
+	}
+	const trajectoryLimitValue = values.get("max-trajectory-tokens");
+	if (trajectoryLimitValue !== undefined) {
+		if (!EXECUTION_POLICY) throw new Error("--max-trajectory-tokens requires an unbudgeted document contract");
+		if (typeof trajectoryLimitValue !== "string") throw new Error("--max-trajectory-tokens requires a positive integer");
+		const trajectoryLimit = Number(trajectoryLimitValue);
+		if (!Number.isSafeInteger(trajectoryLimit) || trajectoryLimit < 1) {
+			throw new Error("--max-trajectory-tokens must be a positive integer");
+		}
+		if (trajectoryLimit !== EXECUTION_POLICY.max_trajectory_tokens) {
+			throw new Error(`--max-trajectory-tokens must match the contract value ${EXECUTION_POLICY.max_trajectory_tokens}`);
+		}
+	}
 	const deadlineValue = values.get("deadline-at-ms");
 	const deadlineAtMs = deadlineValue === undefined ? undefined : typeof deadlineValue === "string" ? Number(deadlineValue) : NaN;
 	if (deadlineAtMs !== undefined && (!Number.isFinite(deadlineAtMs) || deadlineAtMs <= 0)) {
 		throw new Error("--deadline-at-ms must be a positive epoch timestamp");
 	}
-	const defaultContextWindow = DEFAULT_CONTRACT.candidate_pool?.context_window ?? DEFAULT_CONTRACT.max_total_model_tokens;
+	const defaultContextWindow = DEFAULT_CONTRACT.candidate_pool?.context_window ?? DEFAULT_CONTRACT.context_policy?.context_window ??
+		(typeof DEFAULT_CONTRACT.max_total_model_tokens === "number" ? DEFAULT_CONTRACT.max_total_model_tokens : 65536);
+	const maxAgentStepsValue = values.get("max-agent-steps");
+	let maxAgentSteps: number | null;
+	if (maxAgentStepsValue === undefined) {
+		maxAgentSteps = DEFAULT_CONTRACT.max_agent_steps;
+	} else if (typeof maxAgentStepsValue === "string" && (maxAgentStepsValue === "none" || maxAgentStepsValue === "null") &&
+		DEFAULT_CONTRACT.max_agent_steps === null) {
+		maxAgentSteps = null;
+	} else {
+		if (typeof maxAgentStepsValue !== "string") throw new Error("--max-agent-steps requires an integer value");
+		const parsed = Number.parseInt(maxAgentStepsValue, 10);
+		if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error("--max-agent-steps must be a positive integer or none");
+		maxAgentSteps = parsed;
+	}
 	return {
 		codeFiles: EVALUATION_TRACK === "code" ? required("code-files") : undefined,
 		preflightOnly,
@@ -597,7 +721,7 @@ function parseArgs(argv: string[]): Args {
 		openaiBaseUrl: String(values.get("openai-base-url") ?? process.env.OPENAI_BASE_URL ?? "http://localhost:13131/v1"),
 		openaiApiKey: String(values.get("openai-api-key") ?? process.env.OPENAI_API_KEY ?? "inspect"),
 		model: String(values.get("model") ?? "inspect"),
-		maxAgentSteps: positiveInt("max-agent-steps", DEFAULT_CONTRACT.max_agent_steps),
+		maxAgentSteps,
 		contextWindow: positiveInt("context-window", defaultContextWindow),
 		timeoutSeconds,
 		deadlineAtMs,
@@ -982,6 +1106,22 @@ type EvidenceState = {
 
 type BashTiming = { wallSeconds: number; calls: number };
 
+export type BashResultStatus = "success" | "nonzero_exit" | "error" | "terminated";
+
+export function classifyBashResult(
+	exitCode: number,
+	terminationReason: string,
+): BashResultStatus {
+	if (terminationReason) return "terminated";
+	if (exitCode === 0) return "success";
+	// grep and rg commonly use status 1 for no matches. Preserve that nonfatal
+	// status without guessing whether a compound command's final status came
+	// from a search or a later command; the exact exit code and stderr remain in
+	// the tool result for the model to interpret.
+	if (exitCode === 1) return "nonzero_exit";
+	return "error";
+}
+
 // Recover IDs only from trusted workspace filenames, never from submitted IDs.
 // This preserves original IDs such as report.md, a%2Fb and 100% exactly.
 export function corpusDocumentIds(filenames: string[]): { ids: Set<string>; aliases: Map<string, string> } {
@@ -1275,10 +1415,11 @@ export function createBashTool(
 						: signal?.aborted
 							? "[aborted; process terminated]"
 							: "";
+				const status = classifyBashResult(exitCode, terminationReason);
 				const commandOutput = truncate([stdout, stderr ? `STDERR:\n${stderr}` : ""].filter(Boolean).join("\n"), DEFAULT_CONTRACT.tool_result_max_bytes - 256);
-				const text = truncate([commandOutput, terminationReason, `exit_code=${exitCode}`].filter(Boolean).join("\n"));
+				const text = truncate([commandOutput || "[stdout/stderr empty]", terminationReason, `exit_code=${exitCode}`, `status=${status}`].filter(Boolean).join("\n"));
 				const bodyEvidence = false; // Arbitrary shell text is never proof of a corpus read.
-				return { content: [{ type: "text", text }], details: { exitCode, bodyEvidence }, terminate: false };
+				return { content: [{ type: "text", text }], details: { exitCode, status, bodyEvidence }, terminate: false };
 			} finally {
 				clearTimeout(timeout);
 				if (bashTiming && bashStarted !== undefined) bashTiming.wallSeconds += elapsedSeconds(bashStarted);
@@ -1319,7 +1460,11 @@ function parseRankedIds(value: unknown): string[] | undefined {
 
 export function parseFinalJson(text: string): ParsedFinal | undefined {
 	try {
-		const value = parseAdaptedJson(text);
+		const source = stripModelNoise(text);
+		const lines = source.split(/\r?\n/);
+		const fenced = lines.length >= 3 && /^```json[ \t]*$/.test(lines[0]) && /^```[ \t]*$/.test(lines.at(-1)!);
+		const value: unknown = JSON.parse(fenced ? lines.slice(1, -1).join("\n") : source);
+		const sourceAdapter = fenced ? "json_code_fence" : undefined;
 		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 		const parsed = value as Record<string, unknown>;
 		const strictRanked = parseRankedIds(parsed?.ranked_doc_ids);
@@ -1329,7 +1474,7 @@ export function parseFinalJson(text: string): ParsedFinal | undefined {
 			Object.keys(parsed).length === 1 &&
 			strictRanked
 		) {
-			return { ranked_doc_ids: strictRanked };
+			return { ranked_doc_ids: strictRanked, ...(sourceAdapter ? { adapter: sourceAdapter } : {}) };
 		}
 		const topDocuments = parseRankedIds(parsed?.top_documents);
 		if (
@@ -1338,7 +1483,11 @@ export function parseFinalJson(text: string): ParsedFinal | undefined {
 			Object.keys(parsed).length === 1 &&
 			topDocuments
 		) {
-			return { ranked_doc_ids: topDocuments, adapter: "top_documents_to_ranked_doc_ids" };
+			const adapter = [sourceAdapter, "top_documents_to_ranked_doc_ids"].filter(Boolean).join("+");
+			return {
+				ranked_doc_ids: topDocuments,
+				...(adapter ? { adapter } : {}),
+			};
 		}
 	} catch {
 		return undefined;
@@ -1423,7 +1572,7 @@ function createModel(provider: Args["modelProvider"], id: string, baseUrl: strin
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow,
-		maxTokens: DEFAULT_CONTRACT.max_model_output_tokens,
+		maxTokens: DEFAULT_CONTRACT.max_model_output_tokens ?? 1024,
 	};
 }
 
@@ -1464,7 +1613,8 @@ export function estimateBudgetReserve(context: Context, policy: Pick<BudgetContr
 		throw new Error("Invalid budget forecast parameters");
 	}
 	const nextInput = estimateNextInputTokens(context, true, bytesPerToken);
-	const requestOverhead = DEFAULT_CONTRACT.max_model_output_tokens + safetyTokens;
+	const maxOutputTokens = DEFAULT_CONTRACT.max_model_output_tokens ?? 1024;
+	const requestOverhead = maxOutputTokens + safetyTokens;
 	const nextRequest = nextInput + requestOverhead;
 	const toolGrowth = Math.ceil(DEFAULT_CONTRACT.tool_result_max_bytes / bytesPerToken);
 	let reserve: number;
@@ -1474,7 +1624,7 @@ export function estimateBudgetReserve(context: Context, policy: Pick<BudgetContr
 		// Decide whether ANOTHER search is affordable, not merely whether we can
 		// finalize now. Replay the new output, tool result and control prompts in
 		// every later request. These forecasts never add to measured token usage.
-		const output = DEFAULT_CONTRACT.max_model_output_tokens;
+		const output = maxOutputTokens;
 		// Use rendered prompt bounds: the low-budget reason is the longest
 		// finalization reason, and ID diagnostics are capped at 4000 UTF-8 bytes.
 		const remainingDigits = String(DEFAULT_CONTRACT.max_total_model_tokens);
@@ -1498,10 +1648,10 @@ export function estimateBudgetReserve(context: Context, policy: Pick<BudgetContr
 	} else {
 		// Preserve the v5 control arm exactly: reserve one search/read, final
 		// submission and one repair, including the next tool result replay.
-		const afterSearchInput = nextInput + DEFAULT_CONTRACT.max_model_output_tokens + toolGrowth;
+		const afterSearchInput = nextInput + maxOutputTokens + toolGrowth;
 		reserve = Math.max(policy.reserve_tokens,
 			nextRequest + (afterSearchInput + requestOverhead) +
-			(afterSearchInput + DEFAULT_CONTRACT.max_model_output_tokens + requestOverhead));
+			(afterSearchInput + maxOutputTokens + requestOverhead));
 	}
 	return { nextInput, nextRequest, toolGrowth, safetyTokens, bytesPerToken, reserve,
 		...(policy.dynamic_reserve ? { finalReserve, requiredReadReserve } : {}) };
@@ -1532,7 +1682,7 @@ async function createMockStreamFn(mockScript: string): Promise<StreamFn> {
 				return;
 			}
 			const message = step.type === "final"
-				? fauxAssistantMessage(step.text, { stopReason: "stop" })
+				? fauxAssistantMessage(step.text, { stopReason: step.stopReason ?? "stop" })
 				: fauxAssistantMessage(
 					(step.type === "tool_call" ? [step] : step.calls).map((call) =>
 						fauxToolCall(call.name, call.arguments, { id: call.id })),
@@ -1630,13 +1780,15 @@ async function main() {
 
 		let turns = 0;
 		let totalModelTokens = 0;
+		let trajectoryInputTokens: number | null = null;
+		let trajectoryOutputTokens: number | null = null;
 		let structuredFailure: StructuredFailure = null;
 		const events: unknown[] = [];
 		const evidence: EvidenceState = { bodyReadFiles: new Set(), contentSearchCommands: [], readReceipts: [] };
 		const corpusIds = codeFiles ? undefined : corpusDocumentIds(await readdir(sandbox.corpus));
 		const repairReasons: string[] = [];
 		const budgetPolicy = DEFAULT_CONTRACT.budget_control;
-		if (budgetPolicy?.tokenizer_reserve && args.modelProvider !== "mock") tokenCounter = createTokenCounter();
+		if (!IS_UNBUDGETED && budgetPolicy?.tokenizer_reserve && args.modelProvider !== "mock") tokenCounter = createTokenCounter();
 		const bashTiming: BashTiming | undefined = isV2 ? { wallSeconds: 0, calls: 0 } : undefined;
 		const stageTiming = isV2 ? () => ({
 			sandbox_validate_seconds: sandboxValidateSeconds,
@@ -1667,15 +1819,15 @@ async function main() {
 				seed: DEFAULT_CONTRACT.generation_config.seed,
 				enableThinking: DEFAULT_CONTRACT.generation_config.enable_thinking,
 				contextPreflight: (currentModel, context) => {
-					if (tokenCounter) return; // Exact dispatch guard runs for every request below.
+					if (IS_UNBUDGETED || tokenCounter) return; // The provider owns context validation for unbudgeted runs.
 					const estimatedInputTokens = estimateNextInputTokens(context);
 					if (
-						estimatedInputTokens + DEFAULT_CONTRACT.max_model_output_tokens + CONTEXT_SAFETY_TOKENS >
+						estimatedInputTokens + (DEFAULT_CONTRACT.max_model_output_tokens ?? 1024) + CONTEXT_SAFETY_TOKENS >
 						currentModel.contextWindow
 					) {
 						throw new Error(
 							`DCI_CONTEXT_WINDOW_PREFLIGHT: estimated input ${estimatedInputTokens} plus ` +
-								`${DEFAULT_CONTRACT.max_model_output_tokens} output and ${CONTEXT_SAFETY_TOKENS} safety tokens ` +
+								`${DEFAULT_CONTRACT.max_model_output_tokens ?? 1024} output and ${CONTEXT_SAFETY_TOKENS} safety tokens ` +
 								`exceeds model context window ${currentModel.contextWindow}`,
 						);
 					}
@@ -1687,13 +1839,14 @@ async function main() {
 			streamFn: async (currentModel, context, options) => {
 				if (tokenCounter) {
 					dispatchedInput = await tokenCounter.count(context);
-					const required = dispatchedInput + DEFAULT_CONTRACT.max_model_output_tokens;
-					const remaining = DEFAULT_CONTRACT.max_total_model_tokens - totalModelTokens;
+					const maxOutputTokens = DEFAULT_CONTRACT.max_model_output_tokens ?? 1024;
+					const required = dispatchedInput + maxOutputTokens;
+					const remaining = DEFAULT_CONTRACT.max_total_model_tokens! - totalModelTokens;
 					tokenChecks.push({ turn: turns + 1, predicted_input: dispatchedInput, remaining_tokens: remaining,
 						source: tokenCounter.source, dispatched: required <= remaining && required <= currentModel.contextWindow });
 					if (required > remaining || required > currentModel.contextWindow) {
 						structuredFailure = makeFailure(required > remaining ? "token_limit" : "context_overflow",
-							`tokenized input ${dispatchedInput} plus output cap ${DEFAULT_CONTRACT.max_model_output_tokens} cannot fit`);
+							`tokenized input ${dispatchedInput} plus output cap ${maxOutputTokens} cannot fit`);
 						throw new Error(structuredFailure!.message);
 					}
 				}
@@ -1715,18 +1868,42 @@ async function main() {
 				}
 				return undefined;
 			},
+			afterToolCall: async ({ toolCall, result, isError }) => {
+				if (toolCall.name !== "bash" || isError) return undefined;
+				const status = (result.details as { status: BashResultStatus }).status;
+				if (status === "error" || status === "terminated") return { isError: true };
+				return undefined;
+			},
 			shouldStopAfterTurn: async ({ message, context }) => {
 				turns++;
 				if (structuredFailure) return true;
 				const currentUsage = readMessageUsage(message);
-				if (!currentUsage.available) {
+				if (!currentUsage.available && !IS_UNBUDGETED) {
 					structuredFailure = makeFailure(
 						"usage_unavailable",
 						`model usage was missing or incomplete on assistant turn ${turns}`,
 					);
 					return true;
 				}
-				totalModelTokens += currentUsage.value.totalTokens;
+				if (currentUsage.available) totalModelTokens += currentUsage.value.totalTokens;
+				if (IS_UNBUDGETED && currentUsage.available) {
+					trajectoryInputTokens = currentUsage.value.input;
+					trajectoryOutputTokens = currentUsage.value.output;
+				} else if (IS_UNBUDGETED) {
+					trajectoryInputTokens = null;
+					trajectoryOutputTokens = null;
+					if (message.stopReason === "error") {
+						structuredFailure = failureFromAgentError(message.errorMessage ?? "model returned an error without usage");
+						return true;
+					}
+				}
+				if (IS_UNBUDGETED && message.stopReason === "length") {
+					structuredFailure = makeFailure(
+						"agent_error",
+						"assistant stop_reason=length before a valid final answer; raw model output is retained and no repair is attempted",
+					);
+					return true;
+				}
 				if (tokenCounter && dispatchedInput !== undefined) {
 					Object.assign(tokenChecks[tokenChecks.length - 1], { actual_input: currentUsage.value.input,
 						input_delta: currentUsage.value.input - dispatchedInput });
@@ -1739,11 +1916,19 @@ async function main() {
 					structuredFailure = makeFailure("timeout", "sample wall deadline reached before final acceptance");
 					return true;
 				}
-				if (currentUsage.value.output > DEFAULT_CONTRACT.max_model_output_tokens) {
+				if (DEFAULT_CONTRACT.max_model_output_tokens !== null && currentUsage.value.output > DEFAULT_CONTRACT.max_model_output_tokens) {
 					structuredFailure = makeFailure("agent_error", "backend exceeded per-turn output token limit");
 					return true;
 				}
-				if (totalModelTokens >= DEFAULT_CONTRACT.max_total_model_tokens) {
+				if (IS_UNBUDGETED && EXECUTION_POLICY && trajectoryInputTokens !== null && trajectoryOutputTokens !== null &&
+					trajectoryInputTokens + trajectoryOutputTokens >= EXECUTION_POLICY.max_trajectory_tokens) {
+					structuredFailure = makeFailure(
+						"token_limit",
+						`final provider request input/output tokens reached trajectory limit ${EXECUTION_POLICY.max_trajectory_tokens}`,
+					);
+					return true;
+				}
+				if (!IS_UNBUDGETED && DEFAULT_CONTRACT.max_total_model_tokens !== null && totalModelTokens >= DEFAULT_CONTRACT.max_total_model_tokens) {
 					structuredFailure = makeFailure(
 						"token_limit",
 						`cumulative model input/output tokens reached ${DEFAULT_CONTRACT.max_total_model_tokens}`,
@@ -1753,10 +1938,14 @@ async function main() {
 				const parsed = parseRuntimeFinal(finalAnswerFrom(context.messages), sandbox);
 				if (parsed && hasBodyEvidence(evidence)) {
 					// Any ID/schema repair after a completed retrieval must not restart searching.
-					if (budgetPolicy) finalizing = true;
+					if (budgetPolicy || isV2) finalizing = true;
 					return true;
 				}
-				if (turns >= args.maxAgentSteps) {
+				if (IS_UNBUDGETED && !message.content.some((part) => part.type === "toolCall")) {
+					finalizing = true;
+					return true;
+				}
+				if (args.maxAgentSteps !== null && turns >= args.maxAgentSteps) {
 					structuredFailure = makeFailure(
 						"max_agent_steps",
 						"max_agent_steps reached before an acceptable final answer",
@@ -1777,7 +1966,7 @@ async function main() {
 						identicalCalls = signature === lastToolSignature ? identicalCalls + 1 : 1;
 						lastToolSignature = signature;
 					}
-					const remaining = DEFAULT_CONTRACT.max_total_model_tokens - totalModelTokens;
+					const remaining = DEFAULT_CONTRACT.max_total_model_tokens! - totalModelTokens;
 					const hasEvidence = hasBodyEvidence(evidence);
 					const countedContext = { ...context, tools: searchTools, messages: context.messages.filter((item): item is Message =>
 						item.role === "assistant" || item.role === "user" || item.role === "toolResult") };
@@ -1876,6 +2065,7 @@ async function main() {
 				message.role === "assistant" || message.role === "user" || message.role === "toolResult");
 			const observedTokens = messages.reduce((sum, message) => message.role === "assistant"
 				? sum + readMessageUsage(message).value.totalTokens : sum, 0);
+			const trajectory = IS_UNBUDGETED && EXECUTION_POLICY ? trajectoryMeasurement(messages) : undefined;
 			writeJsonAtomicSync(trace, {
 				...(codeFiles ? { evaluation_track: "code" } : {}),
 				schema_version: DEFAULT_CONTRACT.trajectory_schema_version,
@@ -1887,6 +2077,10 @@ async function main() {
 				...(runtime ? { agent_runtime: runtime.identity } : {}),
 				task_instruction: taskInstruction, failure: structuredFailure,
 				usage_summary: usageSummary(messages, observedTokens), usage_by_turn: usageByTurn(messages),
+				...(trajectory ? {
+					execution_policy: EXECUTION_POLICY,
+					...trajectory,
+				} : {}),
 				events, messages, body_evidence: { read_receipts: evidence.readReceipts },
 				...(stageTiming ? { stage_timing: stageTiming() } : {}),
 				});
@@ -1919,11 +2113,12 @@ async function main() {
 					if (budgetPolicy && totalModelTokens > 0) {
 						const messages = agent.state.messages.filter((item): item is Message =>
 							item.role === "assistant" || item.role === "user" || item.role === "toolResult");
+						const maxOutputTokens = DEFAULT_CONTRACT.max_model_output_tokens ?? 1024;
 						const estimated = tokenCounter ? await tokenCounter.count({ systemPrompt: agent.state.systemPrompt,
 							tools: agent.state.tools, messages: [...messages, { role: "user", content: nextPrompt, timestamp: 0 }] }) +
-							DEFAULT_CONTRACT.max_model_output_tokens : estimateNextInputTokens({ messages }, true) + Buffer.byteLength(nextPrompt, "utf8") +
-							DEFAULT_CONTRACT.max_model_output_tokens + CONTEXT_SAFETY_TOKENS;
-						if (estimated > DEFAULT_CONTRACT.max_total_model_tokens - totalModelTokens) {
+							maxOutputTokens : estimateNextInputTokens({ messages }, true) + Buffer.byteLength(nextPrompt, "utf8") +
+							maxOutputTokens + CONTEXT_SAFETY_TOKENS;
+						if (estimated > DEFAULT_CONTRACT.max_total_model_tokens! - totalModelTokens) {
 							structuredFailure = makeFailure("token_limit", "remaining cumulative budget cannot safely fund finalization or repair");
 							break;
 						}
@@ -1948,7 +2143,7 @@ async function main() {
 		if (!structuredFailure && unavailableUsageMessage?.stopReason === "error") {
 			structuredFailure = failureFromAgentError(unavailableUsageMessage.errorMessage ?? "agent returned an error");
 		}
-		if (!structuredFailure && unavailableUsageMessage) {
+		if (!structuredFailure && unavailableUsageMessage && !IS_UNBUDGETED) {
 			structuredFailure = makeFailure("usage_unavailable", "model usage was missing or incomplete");
 		}
 		let finalText = finalAnswerFrom(agent.state.messages);
@@ -1956,11 +2151,11 @@ async function main() {
 		let finalIssue = runtimeFinalIssue(parsed, evidence, corpusIds);
 		// V2 repair of a submitted answer must not reopen retrieval merely
 		// because its JSON failed to parse. ID repairs already finalize above.
-		if (isV2 && hasBodyEvidence(evidence)) finalizing = true;
+		if (IS_UNBUDGETED || (isV2 && hasBodyEvidence(evidence))) finalizing = true;
 		while (
 			!structuredFailure &&
 			finalIssue &&
-			turns < args.maxAgentSteps &&
+			(args.maxAgentSteps === null || turns < args.maxAgentSteps) &&
 			repairReasons.length < DEFAULT_CONTRACT.max_final_repair_turns
 		) {
 			await promptWithControls(buildRepairPrompt(finalIssue, finalizing), finalIssue);
@@ -1973,7 +2168,7 @@ async function main() {
 					repairUnavailableUsageMessage.errorMessage ?? "agent returned an error",
 				);
 			}
-			if (!structuredFailure && repairUnavailableUsageMessage) {
+			if (!structuredFailure && repairUnavailableUsageMessage && !IS_UNBUDGETED) {
 				structuredFailure = makeFailure("usage_unavailable", "model usage was missing or incomplete");
 			}
 			finalText = finalAnswerFrom(agent.state.messages);
@@ -1992,6 +2187,7 @@ async function main() {
 			(message): message is Message => message.role === "assistant" || message.role === "user" || message.role === "toolResult",
 		);
 		const usage = usageSummary(messageSnapshot, totalModelTokens);
+		const trajectory = IS_UNBUDGETED && EXECUTION_POLICY ? trajectoryMeasurement(messageSnapshot) : undefined;
 		const completedAt = new Date().toISOString();
 		const result = {
 			pi_result_version: DEFAULT_CONTRACT.pi_final_result_version,
@@ -2016,6 +2212,10 @@ async function main() {
 			repair_reasons: repairReasons,
 			usage_summary: usage,
 			usage,
+			...(trajectory ? {
+				execution_policy: EXECUTION_POLICY,
+				...trajectory,
+			} : {}),
 			...(stageTiming ? { stage_timing: stageTiming() } : {}),
 			body_evidence: {
 				read_files: [...evidence.bodyReadFiles].sort(),
@@ -2036,6 +2236,7 @@ async function main() {
 				max_total_model_tokens: DEFAULT_CONTRACT.max_total_model_tokens,
 				max_final_output_tokens: DEFAULT_CONTRACT.max_final_output_tokens,
 				max_model_output_tokens: DEFAULT_CONTRACT.max_model_output_tokens,
+				...(EXECUTION_POLICY ? { execution_policy: EXECUTION_POLICY } : {}),
 				generation_config: DEFAULT_CONTRACT.generation_config,
 				...(DEFAULT_CONTRACT.candidate_pool ? { candidate_pool: DEFAULT_CONTRACT.candidate_pool } : {}),
 				...(budgetPolicy ? { budget_control: budgetPolicy } : {}),
@@ -2077,6 +2278,10 @@ async function main() {
 					failure,
 					usage_summary: usage,
 					usage,
+					...(trajectory ? {
+						execution_policy: EXECUTION_POLICY,
+						...trajectory,
+					} : {}),
 					usage_by_turn: usageByTurn(messageSnapshot),
 					...(stageTiming ? { stage_timing: stageTiming() } : {}),
 					body_evidence: result.body_evidence,

@@ -42,7 +42,7 @@ test("tokenizer forecast counts known contexts and scales only unknown growth", 
 	assert.ok(single.reserve < 32000);
 });
 
-test("recorded smoke requests match tokenizer counts and no longer force early finalization", {
+test("legacy budget smoke fixture preserves tokenizer accounting", {
 	skip: !process.env.DCI_TEST_LOCAL_TOKENIZER || !existsSync(smoke),
 }, async () => {
 	const counter = createTokenCounter();
@@ -85,7 +85,7 @@ test("recorded smoke requests match tokenizer counts and no longer force early f
 	} finally { counter.close(); }
 });
 
-test("old legal 96k failure reserves a required read earlier and can fund final plus repair", {
+test("legacy 96k budget fixture preserves required-read reserve accounting", {
 	skip: !process.env.DCI_TEST_LOCAL_TOKENIZER || !existsSync(old),
 }, async () => {
 	const counter = createTokenCounter();
@@ -111,80 +111,109 @@ test("old legal 96k failure reserves a required read earlier and can fund final 
 	} finally { counter.close(); }
 });
 
-test("exact counter dispatches, finalizes and repairs under 32k/64k/96k; guards block before HTTP", {
-	skip: !process.env.DCI_TOKEN_COUNT_PYTHON || !existsSync("/usr/bin/bwrap"),
+test("unbudgeted bridge continues beyond cumulative budgets, skips tokenizer, omits max_tokens, and disables repair tools", {
+	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
-	for (const mode of ["32000", "64000", "96000", "token_limit", "context_overflow", "mismatch", "counter_failure"]) {
-		const workspace = await mkdtemp(join(tmpdir(), "dci-counted-budget-"));
-		let requests = 0;
-		let finals = 0;
-		const server = createServer(async (request, response) => {
-			const chunks: Buffer[] = [];
-			for await (const chunk of request) chunks.push(Buffer.from(chunk));
-			const body = JSON.parse(Buffer.concat(chunks).toString()) as { messages: Array<{ role: string; content?: string | null }>; tools?: unknown[] };
-			const input = mode === "token_limit" ? 31500 : mode === "context_overflow" ? 65000 : 1000 + 100 * body.messages.length;
-			response.setHeader("content-type", "application/json");
-			if (request.url === "/tokenize") {
-				if (mode === "counter_failure" && body.messages.some((message) => message.role === "assistant" &&
-					message.content === "<tool_call>invalid final</tool_call>")) {
-					response.statusCode = 500;
-					response.end("counter unavailable during repair");
-					return;
-				}
-				response.end(JSON.stringify({ count: input }));
-				return;
-			}
-			requests++;
-			const final = body.tools?.length === 0;
-			if (final) finals++;
-			response.end(JSON.stringify({ choices: [{ finish_reason: final ? "stop" : "tool_calls", message: final
-				? { content: finals === 1 ? "<tool_call>invalid final</tool_call>" : '{"ranked_doc_ids":["doc"]}' }
-				: { content: "", tool_calls: [{ id: `read-${requests}`, type: "function", function: {
-					name: "read", arguments: JSON.stringify({ path: "doc.md", offset: requests % 8, limit: 10 }),
-				} }] } }], usage: { prompt_tokens: input + (mode === "mismatch" ? 1 : 0), completion_tokens: 10 } }));
-		});
-		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-		try {
-			await mkdir(join(workspace, "corpus"));
-			await writeFile(join(workspace, "corpus/doc.md"), "Relevant document evidence repeated for reads.");
-			await writeFile(join(workspace, "query"), "Find relevant documents.");
-			const address = server.address();
-			assert.ok(address && typeof address !== "string");
-			const baseUrl = `http://127.0.0.1:${address.port}/v1`;
-			const env: NodeJS.ProcessEnv = { ...process.env, DCI_PROTOCOL_PROFILE: "document-pool-v2-lite",
-				DCI_DOCUMENT_TOKEN_BUDGET: mode === "context_overflow" ? "96000" : /^\d+$/.test(mode) ? mode : "32000",
-				DCI_TOKEN_COUNT_BASE_URL: baseUrl, DCI_TOKEN_COUNT_MODEL: "scripted", NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" };
-			delete env.DCI_PROTOCOL_CONTRACT_SHA256;
-			const child = spawn(process.execPath, ["--import", "tsx", "scripts/dci-run.ts", "--query-file", join(workspace, "query"),
-				"--workspace", workspace, "--output", join(workspace, "final.json"), "--trace", join(workspace, "trace.json"),
-				"--openai-base-url", baseUrl, "--timeout-seconds", "none"], { cwd: join(root, "pi-dci"), env });
-			let stderr = "";
-			child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
-			child.stdout.resume();
-			const code = await new Promise<number | null>((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
-			assert.ok(code === 0 || code === 2, stderr);
-			const result = JSON.parse(await readFile(join(workspace, "final.json"), "utf8")) as {
-				valid_output: boolean; repair_attempts: number; failure: { kind: string } | null;
-				usage_summary: { total_model_tokens: number }; token_checks: Array<{ dispatched: boolean; input_delta?: number }>;
-			};
-			if (/^\d+$/.test(mode)) {
-				assert.equal(result.valid_output, true, JSON.stringify(result));
-				assert.equal(result.repair_attempts, 1);
-				assert.equal(finals, 2);
-				assert.ok(result.usage_summary.total_model_tokens <= Number(mode));
-				assert.equal(result.token_checks.length, requests);
-				assert.ok(result.token_checks.every((check) => check.dispatched && check.input_delta === 0));
-			} else {
-				assert.equal(result.valid_output, false);
-				assert.equal(result.failure?.kind, mode === "mismatch" || mode === "counter_failure" ? "agent_error" : mode);
-				if (mode === "counter_failure") assert.equal(finals, 1);
-				else assert.equal(requests, mode === "mismatch" ? 1 : 0);
-				assert.equal(result.repair_attempts, 0);
-			}
-		} finally {
-			server.closeAllConnections();
-			await new Promise<void>((resolve) => server.close(() => resolve()));
-			await rm(workspace, { recursive: true, force: true });
+	const workspace = await mkdtemp(join(tmpdir(), "dci-unbudgeted-bridge-"));
+	const requests: Array<Record<string, unknown>> = [];
+	let tokenizeRequests = 0;
+	const server = createServer(async (request, response) => {
+		const chunks: Buffer[] = [];
+		for await (const chunk of request) chunks.push(Buffer.from(chunk));
+		const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+		response.setHeader("content-type", "application/json");
+		if (request.url?.endsWith("/tokenize")) {
+			tokenizeRequests++;
+			response.statusCode = 500;
+			response.end(JSON.stringify({ error: "tokenizer must not be contacted for unbudgeted runs" }));
+			return;
 		}
+		if (!request.url?.endsWith("/chat/completions")) {
+			response.statusCode = 404;
+			response.end(JSON.stringify({ error: "unexpected endpoint" }));
+			return;
+		}
+		requests.push(body);
+		const index = requests.length;
+		const message = index === 1
+			? { content: "", tool_calls: [{ id: "read-1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "doc.md" }) } }] }
+			: { content: index === 2 ? "not-json" : '{"ranked_doc_ids":["doc"]}' };
+		const usage = index === 3
+			? { prompt_tokens: 70000, completion_tokens: 2048, total_tokens: 72048 }
+			: { prompt_tokens: 70000, completion_tokens: 10, total_tokens: 70010 };
+		response.end(JSON.stringify({ choices: [{ finish_reason: index === 1 ? "tool_calls" : "stop", message }], usage }));
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	try {
+		await mkdir(join(workspace, "corpus"));
+		await writeFile(join(workspace, "corpus/doc.md"), "Relevant document evidence for the answer.\n");
+		await writeFile(join(workspace, "query"), "Find relevant documents.\n");
+		const address = server.address();
+		assert.ok(address && typeof address !== "string");
+		const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			DCI_PROTOCOL_PROFILE: "document-pool-v2-lite",
+			DCI_TOKEN_COUNT_BASE_URL: baseUrl,
+			DCI_TOKEN_COUNT_MODEL: "scripted",
+			NO_PROXY: "127.0.0.1,localhost",
+			no_proxy: "127.0.0.1,localhost",
+		};
+		delete env.DCI_DOCUMENT_TOKEN_BUDGET;
+		delete env.DCI_PROTOCOL_CONTRACT_SHA256;
+		const output = join(workspace, "final.json");
+		const trace = join(workspace, "trace.json");
+		const child = spawn(process.execPath, ["--import", "tsx", "scripts/dci-run.ts", "--query-file", join(workspace, "query"),
+			"--workspace", workspace, "--output", output, "--trace", trace, "--openai-base-url", baseUrl,
+			"--timeout-seconds", "30", "--max-trajectory-tokens", "1000000"], { cwd: join(root, "pi-dci"), env });
+		let stderr = "";
+		child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+		child.stdout.resume();
+		const code = await new Promise<number | null>((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
+		assert.equal(code, 0, stderr);
+		const result = JSON.parse(await readFile(output, "utf8")) as {
+			valid_output: boolean;
+			failure: { kind: string } | null;
+			repair_attempts: number;
+			usage_summary: { available: boolean; total_model_tokens: number | null };
+			trajectory_tokens: number | null;
+			trajectory_input_tokens: number | null;
+			trajectory_output_tokens: number | null;
+			trajectory_token_method: string | null;
+			trajectory_measurement_available: boolean;
+			token_checks: unknown[];
+			control_events: unknown[];
+			execution_policy: { mode: string; max_trajectory_tokens: number; sample_timeout_seconds: number };
+			contract: Record<string, unknown>;
+		};
+		assert.equal(result.valid_output, true, JSON.stringify(result));
+		assert.equal(result.failure, null);
+		assert.equal(result.repair_attempts, 1);
+		assert.equal(result.usage_summary.available, true);
+		assert.equal(result.usage_summary.total_model_tokens, 212068);
+		assert.equal(result.trajectory_tokens, 72048);
+		assert.equal(result.trajectory_input_tokens, 70000);
+		assert.equal(result.trajectory_output_tokens, 2048);
+		assert.equal(result.trajectory_token_method, "final_request_input_plus_output");
+		assert.equal(result.trajectory_measurement_available, true);
+		assert.deepEqual(result.token_checks, []);
+		assert.deepEqual(result.control_events, []);
+		assert.deepEqual(result.execution_policy, { mode: "unbudgeted", max_trajectory_tokens: 1000000, sample_timeout_seconds: 3600 });
+		assert.equal(Object.hasOwn(result.contract, "budget_control"), false);
+		assert.equal(requests.length, 3);
+		assert.equal(tokenizeRequests, 0);
+		assert.ok(requests.every((body) => !Object.hasOwn(body, "max_tokens")), JSON.stringify(requests));
+		assert.equal((requests[0].tools as unknown[]).length, 2);
+		assert.equal((requests[1].tools as unknown[]).length, 2);
+		assert.deepEqual(requests[2].tools, []);
+		assert.equal(requests[2].tool_choice, "none");
+		const prompts = requests.flatMap((body) => (body.messages as Array<{ content?: unknown }>).map((message) => String(message.content ?? "")));
+		assert.equal(prompts.some((prompt) => prompt.includes("Execution budget")), false);
+		const tracePayload = JSON.parse(await readFile(trace, "utf8")) as { body_evidence?: { read_receipts?: unknown[] } };
+		assert.equal(tracePayload.body_evidence?.read_receipts?.length, 1);
+	} finally {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		await rm(workspace, { recursive: true, force: true });
 	}
 });

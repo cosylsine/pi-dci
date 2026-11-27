@@ -20,7 +20,7 @@ export type InspectBridgeConfig = {
 	baseUrl: string;
 	apiKey: string;
 	model: string;
-	maxTokens: number;
+	maxTokens: number | null;
 	temperature: number;
 	seed: number;
 	enableThinking: boolean;
@@ -208,14 +208,15 @@ export function createBridgeStreamFn(config: InspectBridgeConfig): StreamFn {
 				config.contextPreflight?.(model, context);
 				const baseUrl = config.baseUrl.replace(/\/+$/, "");
 				const readOnly = context.tools?.length === 1 && context.tools[0].name === "read";
+				const toolsDisabled = options?.toolChoice === "none";
 				const request = {
 					model: config.model,
 					messages: toOpenAIMessages(context),
-					tools: toOpenAITools(context.tools),
-					tool_choice: options?.toolChoice === "none"
+					tools: toolsDisabled ? [] : toOpenAITools(context.tools),
+					tool_choice: toolsDisabled
 						? "none"
 						: readOnly ? { type: "function", function: { name: "read" } } : "auto",
-					max_tokens: config.maxTokens,
+					...(config.maxTokens === null ? {} : { max_tokens: config.maxTokens }),
 					temperature: config.temperature,
 					seed: config.seed,
 					chat_template_kwargs: { enable_thinking: config.enableThinking },
@@ -237,7 +238,6 @@ export function createBridgeStreamFn(config: InspectBridgeConfig): StreamFn {
 				if (typeof output.content === "string" && output.content) {
 					content.push({ type: "text", text: output.content });
 				}
-				const toolsDisabled = options?.toolChoice === "none";
 				// A backend that ignores tool_choice must not execute a late tool call.
 				// Preserve the response and its usage as an invalid final for repair.
 				if (toolsDisabled && output.tool_calls?.length) {
@@ -263,7 +263,8 @@ export function createBridgeStreamFn(config: InspectBridgeConfig): StreamFn {
 					? parsePseudoToolCall(content[0].text)
 					: undefined;
 				if (pseudoToolCall) content.splice(0, content.length, pseudoToolCall);
-				const stopReason: AssistantMessage["stopReason"] = choice?.finish_reason === "length"
+				const stopReason: AssistantMessage["stopReason"] =
+					(choice?.finish_reason === "length" || choice?.finish_reason === "max_tokens" || choice?.finish_reason === "model_length")
 					? "length"
 					: content.some((part) => part.type === "toolCall") ? "toolUse" : "stop";
 				const responseUsage = parseUsage(payload.usage);

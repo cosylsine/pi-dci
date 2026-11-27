@@ -10,7 +10,7 @@ export function createTokenCounter() {
 	const localTokenizer = process.env.DCI_TEST_LOCAL_TOKENIZER;
 	const model = process.env.DCI_TOKEN_COUNT_MODEL;
 	if ((!baseUrl && !localTokenizer) || !model) {
-		throw new Error("V2 requires DCI_TOKEN_COUNT_BASE_URL and DCI_TOKEN_COUNT_MODEL for the vLLM tokenizer");
+		throw new Error("V2 requires DCI_TOKEN_COUNT_BASE_URL and DCI_TOKEN_COUNT_MODEL for the serving tokenizer");
 	}
 	const child = spawn(process.env.DCI_TOKEN_COUNT_PYTHON ?? "python3", [
 		fileURLToPath(new URL("../../../dci_bench/agents/token_count.py", import.meta.url)),
@@ -38,12 +38,14 @@ export function createTokenCounter() {
 		pending.shift()?.resolve(result.count);
 	});
 	return {
-		source: baseUrl ? "vllm-tokenize-inspect" : "offline-tokenizer-inspect",
+		source: baseUrl ? `${process.env.DCI_TOKEN_COUNT_BACKEND ?? "vllm"}-tokenize-inspect` : "offline-tokenizer-inspect",
 		count: (context: Context): Promise<number> => {
 			if (failure) return Promise.reject(failure);
 			return new Promise((resolve, reject) => {
 				pending.push({ resolve, reject });
+				const readOnly = context.tools?.length === 1 && context.tools[0].name === "read";
 				child.stdin.write(`${JSON.stringify({ messages: toOpenAIMessages(context), tools: toOpenAITools(context.tools),
+					tool_choice: readOnly ? { type: "function", function: { name: "read" } } : "auto",
 					chat_template_kwargs: { enable_thinking: false } })}\n`);
 			});
 		},
