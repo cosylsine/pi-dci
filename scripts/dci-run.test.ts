@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { fauxAssistantMessage, type Context, type Model } from "@earendil-works/pi-ai";
-import { classifyBashResult, corpusDocumentIds, createBashTool, createBridgeStreamFn, createReadTool, documentIdIssue, estimateBudgetReserve, parseFinalJson, parseTimeoutSeconds, parseUsage, sandboxArgs, truncate, utf8Prefix, type CorpusSandbox } from "./dci-run.ts";
+import { appendToolAnnotations, classifyBashResult, corpusDocumentIds, createBashTool, createBridgeStreamFn, createReadTool, detectRepeatLoop, documentIdIssue, estimateBudgetReserve, parseFinalJson, parseTimeoutSeconds, parseUsage, sandboxArgs, truncate, utf8Prefix, type CorpusSandbox } from "./dci-run.ts";
 import { parseAdaptedJson, parsePseudoToolCall, stripModelNoise } from "./adapters/inspect-bridge.ts";
 import { parseRuntimeJson, validateRuntimeDescriptor, type FrozenRuntimeDescriptor } from "./dci-runtime.ts";
 
@@ -48,7 +48,7 @@ type RunnerResult = Record<string, unknown> & {
 	trajectory_token_method?: unknown;
 	trajectory_measurement_available?: unknown;
 	token_checks?: Array<Record<string, unknown>>;
-	control_events?: unknown[];
+	control_events?: ControlEvent[];
 	usage_summary?: {
 		available?: unknown;
 		input_tokens?: unknown;
@@ -57,6 +57,10 @@ type RunnerResult = Record<string, unknown> & {
 		cache_write_tokens?: unknown;
 		total_tokens?: unknown;
 		total_model_tokens?: unknown;
+		observed_turns?: unknown;
+		observed_input_tokens?: unknown;
+		observed_output_tokens?: unknown;
+		observed_total_tokens?: unknown;
 	};
 	stage_timing?: StageTiming;
 	body_evidence?: { read_receipts?: unknown[] };
@@ -67,7 +71,7 @@ type RunnerResult = Record<string, unknown> & {
 		trajectory_output_tokens?: unknown;
 		trajectory_token_method?: unknown;
 		trajectory_measurement_available?: unknown;
-		messages?: Array<{ role?: string; toolName?: string; isError?: boolean; stopReason?: string }>;
+		messages?: Array<{ role?: string; toolName?: string; isError?: boolean; stopReason?: string; content?: unknown }>;
 		events?: TraceEvent[];
 		stage_timing?: StageTiming;
 		control_events?: ControlEvent[];
@@ -946,8 +950,8 @@ test("v2 permits exactly one final repair after a completed read phase", {
 test("unbudgeted keeps tools disabled during the only repair without evidence", {
 	skip: !existsSync("/usr/bin/bwrap"),
 }, async () => {
-	const steps: MockStep[] = Array.from({ length: 6 }, () => ({
-		type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 10, output: 1 },
+	const steps: MockStep[] = Array.from({ length: 6 }, (_, index) => ({
+		type: "tool_call", name: "bash", arguments: { command: `true # search-${index}` }, usage: { input: 10, output: 1 },
 	}));
 	steps.push({ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } });
 	steps.push({ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 10, output: 1 } });
@@ -1055,4 +1059,98 @@ test("unbudgeted leaves trajectory measurement null when the final request usage
 	assert.equal(result.trajectory_output_tokens, null);
 	assert.equal(result.trajectory_token_method, null);
 	assert.equal(result.trajectory_measurement_available, false);
+});
+
+test("detectRepeatLoop identifies 1-cycle and 2-cycle soft and hard patterns", () => {
+	const policy = {
+		soft_repeat_threshold: 2,
+		hard_repeat_threshold: 4,
+		ping_pong_soft_cycles: 2,
+		ping_pong_hard_cycles: 3,
+	};
+	assert.deepEqual(detectRepeatLoop(["A"], policy), { kind: "none", streak: 0, cycles: 0, soft: false, hard: false });
+	assert.deepEqual(detectRepeatLoop(["A", "A"], policy), { kind: "1-cycle", streak: 2, cycles: 0, soft: true, hard: false });
+	assert.deepEqual(detectRepeatLoop(["A", "A", "A", "A"], policy), { kind: "1-cycle", streak: 4, cycles: 0, soft: false, hard: true });
+	assert.deepEqual(detectRepeatLoop(["A", "B", "A", "B"], policy), { kind: "2-cycle", streak: 0, cycles: 2, soft: true, hard: false });
+	assert.deepEqual(detectRepeatLoop(["A", "B", "A", "B", "A", "B"], policy), { kind: "2-cycle", streak: 0, cycles: 3, soft: false, hard: true });
+	assert.deepEqual(detectRepeatLoop(["A", "B", "A", "C"], policy), { kind: "none", streak: 0, cycles: 0, soft: false, hard: false });
+});
+
+test("appendToolAnnotations appends footer and respects tool_result_max_bytes", () => {
+	const oversized = [{ type: "text" as const, text: "x".repeat(9000) }];
+	const out = appendToolAnnotations(oversized, ["[status: turn=1/120 | context=100/65536 (0%)]"], 8192);
+	const textPart = out[0];
+	assert.equal(textPart.type, "text");
+	if (textPart.type === "text") {
+		assert.ok(Buffer.byteLength(textPart.text, "utf8") <= 8192);
+		assert.ok(textPart.text.endsWith("[status: turn=1/120 | context=100/65536 (0%)]"));
+	}
+});
+
+test("unbudgeted appends status footer and soft repeat guardrail without blocking recovery", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 1000, output: 20 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 2000, output: 20 } },
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 3000, output: 20 } },
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 4000, output: 10 } },
+	]);
+	assert.equal(result.valid_output, true);
+	const toolResults = (result.trace?.messages ?? []).filter((m) => m.role === "toolResult");
+	const texts = toolResults.map((m) => JSON.stringify(m.content));
+	assert.match(texts[0] ?? "", /\[status: turn=1\/120 \| context=1020\/65536 \(2%\)\]/);
+	assert.match(texts[1] ?? "", /\[guardrail\] Identical tool call repeated/);
+});
+
+test("unbudgeted gracefully finalizes past hard repeat cap when a read receipt exists", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 100, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 200, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 300, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 400, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true" }, usage: { input: 500, output: 10 } },
+		{ type: "final", text: JSON.stringify({ ranked_doc_ids: ["doc"] }), usage: { input: 600, output: 10 } },
+	]);
+	assert.equal(result.valid_output, true);
+	assert.equal(result.failure, null);
+	assert.equal(result.tool_calls, 5);
+	assert.equal(result.control_events?.length, 1);
+	assert.equal(result.control_events?.[0]?.action, "graceful_finalize");
+});
+
+test("unbudgeted stops hard 2-cycle ping-pong loop when no read receipt exists", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "bash", arguments: { command: "true # a" }, usage: { input: 100, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true # b" }, usage: { input: 200, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true # a" }, usage: { input: 300, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true # b" }, usage: { input: 400, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true # a" }, usage: { input: 500, output: 10 } },
+		{ type: "tool_call", name: "bash", arguments: { command: "true # b" }, usage: { input: 600, output: 10 } },
+	]);
+	assert.equal(result.valid_output, false);
+	assert.equal(result.failure?.kind, "tool_failure");
+	assert.match(result.failure?.message ?? "", /ping-pong/i);
+	assert.equal(result.tool_calls, 6);
+});
+
+test("unbudgeted preserves observed usage counts when a run stops with missing final usage", {
+	skip: !existsSync("/usr/bin/bwrap"),
+}, async () => {
+	const result = await runV2Mock([
+		{ type: "tool_call", name: "read", arguments: { path: "doc.md" }, usage: { input: 100, output: 25 } },
+		{ type: "final", text: "not-json", usage: { input: 200, output: 5 } },
+		{ type: "final", text: "truncated" },
+	]);
+	assert.equal(result.valid_output, false);
+	assert.equal(result.usage_summary?.available, false);
+	assert.equal(result.usage_summary?.total_model_tokens, null);
+	assert.equal(result.usage_summary?.observed_turns, 2);
+	assert.equal(result.usage_summary?.observed_input_tokens, 300);
+	assert.equal(result.usage_summary?.observed_output_tokens, 30);
+	assert.equal(result.usage_summary?.observed_total_tokens, 330);
 });

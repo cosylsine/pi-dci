@@ -9,6 +9,7 @@ import {
 	type Message,
 	type Model,
 	type SimpleStreamOptions,
+	type ThinkingContent,
 	type Tool,
 	type ToolCall,
 	type Usage,
@@ -134,6 +135,130 @@ export function parsePseudoToolCall(text: string): ToolCall | undefined {
 	return undefined;
 }
 
+function resolveSchemaType(paramSchema: unknown): string | undefined {
+	if (!paramSchema || typeof paramSchema !== "object" || Array.isArray(paramSchema)) return undefined;
+	const schema = paramSchema as Record<string, unknown>;
+	if (typeof schema.type === "string") return schema.type.trim().toLowerCase();
+	if (Array.isArray(schema.anyOf)) {
+		for (const variant of schema.anyOf) {
+			if (variant && typeof variant === "object" && !Array.isArray(variant)) {
+				const variantType = (variant as Record<string, unknown>).type;
+				if (typeof variantType === "string" && variantType.trim().toLowerCase() !== "null") {
+					return variantType.trim().toLowerCase();
+				}
+			}
+		}
+	}
+	return undefined;
+}
+
+function convertXmlParamValue(rawValue: string, paramSchema: unknown): unknown {
+	if (rawValue.toLowerCase() === "null") return null;
+	const paramType = resolveSchemaType(paramSchema);
+	if (!paramType) return rawValue;
+	const trimmed = rawValue.trim();
+	if (paramType === "integer") {
+		return /^-?\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : rawValue;
+	}
+	if (paramType === "number") {
+		if (trimmed !== "") {
+			const parsed = Number(trimmed);
+			if (Number.isFinite(parsed)) return parsed;
+		}
+		return rawValue;
+	}
+	if (paramType === "boolean") {
+		const lowered = trimmed.toLowerCase();
+		if (lowered === "true") return true;
+		if (lowered === "false") return false;
+		return rawValue;
+	}
+	if (paramType === "object" || paramType === "array") {
+		try {
+			return JSON.parse(rawValue);
+		} catch {
+			return rawValue;
+		}
+	}
+	return rawValue;
+}
+
+function buildAllowedToolSchemas(tools?: readonly Tool[]): Map<string, Record<string, unknown>> {
+	const allowed = new Map<string, Record<string, unknown>>();
+	if (tools === undefined) {
+		allowed.set("read", {});
+		allowed.set("bash", {});
+		return allowed;
+	}
+	for (const tool of tools) {
+		const params = tool.parameters as unknown;
+		const props =
+			params && typeof params === "object" && !Array.isArray(params) && "properties" in params
+				? (params as { properties?: unknown }).properties
+				: undefined;
+		allowed.set(
+			tool.name,
+			props && typeof props === "object" && !Array.isArray(props) ? (props as Record<string, unknown>) : {},
+		);
+	}
+	return allowed;
+}
+
+export function parseXmlToolCalls(
+	text: string,
+	tools?: readonly Tool[],
+): { toolCalls: ToolCall[]; remainingText: string } {
+	if (!text.includes("<tool_call>")) {
+		return { toolCalls: [], remainingText: text };
+	}
+	const allowedTools = buildAllowedToolSchemas(tools);
+	const toolCallBlockRegex = /<tool_call>([\s\S]*?)<\/tool_call>/g;
+	const functionRegex = /<function=([^>\s]+)>([\s\S]*?)<\/function>/g;
+	const parameterRegex = /<parameter=([^>\s]+)>([\s\S]*?)<\/parameter>/g;
+	const toolCalls: ToolCall[] = [];
+	const parts: string[] = [];
+	let lastIndex = 0;
+
+	for (const blockMatch of text.matchAll(toolCallBlockRegex)) {
+		const blockStart = blockMatch.index ?? 0;
+		const blockFull = blockMatch[0];
+		const blockBody = blockMatch[1];
+		const blockCalls: ToolCall[] = [];
+
+		for (const fnMatch of blockBody.matchAll(functionRegex)) {
+			const functionName = fnMatch[1];
+			const paramProps = allowedTools.get(functionName);
+			if (!paramProps) continue;
+			const fnBody = fnMatch[2];
+			const args: Record<string, unknown> = {};
+			for (const paramMatch of fnBody.matchAll(parameterRegex)) {
+				const paramName = paramMatch[1];
+				let paramValue = paramMatch[2];
+				if (paramValue.startsWith("\r\n")) paramValue = paramValue.slice(2);
+				else if (paramValue.startsWith("\n")) paramValue = paramValue.slice(1);
+				if (paramValue.endsWith("\r\n")) paramValue = paramValue.slice(0, -2);
+				else if (paramValue.endsWith("\n")) paramValue = paramValue.slice(0, -1);
+				args[paramName] = convertXmlParamValue(paramValue, paramProps[paramName]);
+			}
+			const index = toolCalls.length + blockCalls.length;
+			const id = `tool_xml_${createHash("sha1").update(JSON.stringify([index, functionName, args])).digest("hex").slice(0, 12)}`;
+			blockCalls.push(fauxToolCall(functionName, args, { id }));
+		}
+
+		if (blockCalls.length > 0) {
+			parts.push(text.slice(lastIndex, blockStart));
+			lastIndex = blockStart + blockFull.length;
+			toolCalls.push(...blockCalls);
+		}
+	}
+
+	if (toolCalls.length === 0) {
+		return { toolCalls: [], remainingText: text };
+	}
+	parts.push(text.slice(lastIndex));
+	return { toolCalls, remainingText: parts.join("") };
+}
+
 function textOf(content: Message["content"] | AssistantMessage["content"]): string {
 	if (typeof content === "string") return content;
 	return content
@@ -154,6 +279,11 @@ export function toOpenAIMessages(context: Context): Record<string, unknown>[] {
 			messages.push({ role: "user", content: textOf(message.content) });
 		} else if (message.role === "assistant") {
 			const text = textOf(message.content).replace(/\[toolCall:[^\]]+\]/g, "").trim();
+			const thinking = message.content
+				.filter((part): part is ThinkingContent => part.type === "thinking")
+				.map((part) => part.thinking)
+				.filter(Boolean)
+				.join("\n");
 			const toolCalls = message.content
 				.filter((part): part is ToolCall => part.type === "toolCall")
 				.map((part) => ({
@@ -164,6 +294,7 @@ export function toOpenAIMessages(context: Context): Record<string, unknown>[] {
 			messages.push({
 				role: "assistant",
 				content: text || null,
+				...(thinking ? { reasoning_content: thinking } : {}),
 				...(toolCalls.length ? { tool_calls: toolCalls } : {}),
 			});
 		} else if (message.role === "toolResult") {
@@ -195,10 +326,48 @@ type BridgePayload = {
 		finish_reason?: string;
 		message?: {
 			content?: unknown;
+			reasoning_content?: unknown;
+			reasoning?: unknown;
 			tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
 		};
 	}>;
 };
+
+function isContextOverflowPayload(
+	rawContent: unknown,
+	responseUsage: ParsedUsage,
+	finishReason: string | undefined,
+	hasToolCalls: boolean,
+): boolean {
+	if (hasToolCalls || typeof rawContent !== "string") return false;
+	const trimmed = rawContent.trim();
+	if (!trimmed) return false;
+	const zeroOrMissingUsage = !responseUsage.available || responseUsage.value.totalTokens === 0;
+	if (!zeroOrMissingUsage) return false;
+	const lowered = trimmed.toLowerCase();
+	const hasOverflowPhrase =
+		(lowered.includes("you passed") && lowered.includes("input tokens")) ||
+		(lowered.includes("context") &&
+			(lowered.includes("maximum context length") ||
+				lowered.includes("context_length_exceeded") ||
+				lowered.includes("overflow")));
+	if (!hasOverflowPhrase) return false;
+	try {
+		const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const err =
+				parsed.error && typeof parsed.error === "object"
+					? (parsed.error as Record<string, unknown>)
+					: parsed;
+			if (parsed.object === "error" || err.code === 400 || err.type === "BadRequestError") {
+				return true;
+			}
+		}
+	} catch {
+		// Fall through to finishReason-gated raw overflow text detection.
+	}
+	return finishReason === "length" || finishReason === "max_tokens" || finishReason === "model_length";
+}
 
 export function createBridgeStreamFn(config: InspectBridgeConfig): StreamFn {
 	return async (model, context, options?: SimpleStreamOptions) => {
@@ -234,7 +403,33 @@ export function createBridgeStreamFn(config: InspectBridgeConfig): StreamFn {
 				if (!response.ok) throw new Error(JSON.stringify(payload));
 				const choice = payload.choices?.[0];
 				const output = choice?.message ?? {};
+				const responseUsage = parseUsage(payload.usage);
+				if (isContextOverflowPayload(output.content, responseUsage, choice?.finish_reason, Boolean(output.tool_calls?.length))) {
+					const overflowMessage: AssistantMessage = {
+						role: "assistant",
+						content: [{ type: "text", text: "" }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: unavailableUsage(),
+						stopReason: "error",
+						errorMessage: String(output.content),
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "error", reason: "error", error: overflowMessage });
+					stream.end(overflowMessage);
+					return;
+				}
 				const content: AssistantMessage["content"] = [];
+				const rawReasoning =
+					typeof output.reasoning_content === "string"
+						? output.reasoning_content
+						: typeof output.reasoning === "string"
+							? output.reasoning
+							: "";
+				if (rawReasoning) {
+					content.push({ type: "thinking", thinking: rawReasoning });
+				}
 				if (typeof output.content === "string" && output.content) {
 					content.push({ type: "text", text: output.content });
 				}
@@ -259,15 +454,64 @@ export function createBridgeStreamFn(config: InspectBridgeConfig): StreamFn {
 						arguments: parsedArgs,
 					});
 				}
-				const pseudoToolCall = !toolsDisabled && content.length === 1 && content[0]?.type === "text"
-					? parsePseudoToolCall(content[0].text)
-					: undefined;
-				if (pseudoToolCall) content.splice(0, content.length, pseudoToolCall);
+				const isLengthTruncated =
+					choice?.finish_reason === "length" ||
+					choice?.finish_reason === "max_tokens" ||
+					choice?.finish_reason === "model_length";
+				const textIndex = content.findIndex((part) => part.type === "text");
+				const pseudoToolCall =
+					!toolsDisabled &&
+					!isLengthTruncated &&
+					!output.tool_calls?.length &&
+					textIndex >= 0 &&
+					content.filter((part) => part.type === "text").length === 1
+						? parsePseudoToolCall((content[textIndex] as { type: "text"; text: string }).text)
+						: undefined;
+				if (pseudoToolCall) content.splice(textIndex, 1, pseudoToolCall);
+				if (
+					!toolsDisabled &&
+					!isLengthTruncated &&
+					!output.tool_calls?.length &&
+					!content.some((part) => part.type === "toolCall")
+				) {
+					if (textIndex >= 0) {
+						const textPart = content[textIndex] as { type: "text"; text: string };
+						if (textPart.text.includes("<tool_call>")) {
+							const { toolCalls: xmlCalls, remainingText } = parseXmlToolCalls(textPart.text, context.tools);
+							if (xmlCalls.length > 0) {
+								if (remainingText.trim()) {
+									content.splice(textIndex, 1, { type: "text", text: remainingText.trim() });
+								} else {
+									content.splice(textIndex, 1);
+								}
+								content.push(...xmlCalls);
+							}
+						}
+					}
+					const hasVisibleText = content.some((part) => part.type === "text" && part.text.trim().length > 0);
+					if (!content.some((part) => part.type === "toolCall") && !hasVisibleText && rawReasoning.includes("<tool_call>")) {
+						const { toolCalls: xmlCalls, remainingText } = parseXmlToolCalls(rawReasoning, context.tools);
+						if (xmlCalls.length > 0) {
+							for (let idx = content.length - 1; idx >= 0; idx--) {
+								const part = content[idx];
+								if (part.type === "text") {
+									content.splice(idx, 1);
+								} else if (part.type === "thinking") {
+									if (remainingText.trim()) {
+										content.splice(idx, 1, { type: "thinking", thinking: remainingText.trim() });
+									} else {
+										content.splice(idx, 1);
+									}
+								}
+							}
+							content.push(...xmlCalls);
+						}
+					}
+				}
 				const stopReason: AssistantMessage["stopReason"] =
-					(choice?.finish_reason === "length" || choice?.finish_reason === "max_tokens" || choice?.finish_reason === "model_length")
+					isLengthTruncated
 					? "length"
 					: content.some((part) => part.type === "toolCall") ? "toolUse" : "stop";
-				const responseUsage = parseUsage(payload.usage);
 				const message: AssistantMessage = {
 					role: "assistant",
 					content,

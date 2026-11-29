@@ -6,7 +6,7 @@ import { access, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Agent, type AgentEvent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentEvent, type AgentTool, type AgentToolResult, type StreamFn } from "@earendil-works/pi-agent-core";
 import {
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
@@ -63,10 +63,23 @@ type BudgetControlPolicy = {
 	final_repair_prompt: string;
 };
 
+type GuardrailsPolicy = {
+	version: "neutral-guardrails-v1";
+	status_footer: boolean;
+	soft_repeat_threshold: number;
+	hard_repeat_threshold: number;
+	ping_pong_soft_cycles: number;
+	ping_pong_hard_cycles: number;
+	context_finalize_ratio: number;
+	max_turns: number;
+	graceful_finalization: boolean;
+};
+
 type ExecutionPolicy = {
 	mode: "unbudgeted";
 	max_trajectory_tokens: number;
 	sample_timeout_seconds: number;
+	guardrails?: GuardrailsPolicy;
 };
 
 type CandidatePoolPolicy = {
@@ -121,6 +134,7 @@ type CanonicalContract = {
 	query_prompt_template: string;
 	task_instruction_template: string;
 	repair_prompt_template: string;
+	graceful_final_prompt_template?: string;
 	document_id_policy?: Record<string, unknown>;
 	tool_output_policy?: Record<string, unknown>;
 };
@@ -183,6 +197,7 @@ function resolveDocumentPool(profileName: string, tierReference: string): {
 	budgetControl?: Pick<BudgetControlPolicy, "reserve_tokens" | "initial_prompt" | "final_prompt" | "final_repair_prompt">;
 	idPromptExample: string;
 	repairPromptTemplate?: string;
+	gracefulFinalPromptTemplate?: string;
 } {
 	const isV2 = profileName === "lite" || profileName === "full" || profileName.startsWith("document-pool-v2-") ||
 		tierReference === "lite" || tierReference === "full" || tierReference.startsWith("document-pool-v2-");
@@ -263,9 +278,31 @@ function resolveDocumentPool(profileName: string, tierReference: string): {
 	if (idPromptExample !== "d000001.md -> d000001") throw new Error("Document pool short ID example is invalid");
 	const promptPolicy = config.prompt_policy;
 	const finalRepairPrompt = requiredDocumentPoolString(promptPolicy.final_repair_prompt, "prompt_policy.final_repair_prompt");
+	let finalGracefulPrompt: string | undefined;
 	let budgetControl: Pick<BudgetControlPolicy, "reserve_tokens" | "initial_prompt" | "final_prompt" | "final_repair_prompt"> | undefined;
 	if (unbudgeted) {
 		if (!finalRepairPrompt.includes(idPromptExample)) throw new Error("Document pool repair prompt does not match the short ID policy");
+		finalGracefulPrompt = requiredDocumentPoolString(promptPolicy.final_graceful_prompt, "prompt_policy.final_graceful_prompt");
+		if (!finalGracefulPrompt.includes(idPromptExample)) throw new Error("Document pool graceful final prompt does not match the short ID policy");
+		const guardrails = config.execution_policy?.guardrails as Record<string, unknown> | undefined;
+		if (!guardrails || typeof guardrails !== "object" || guardrails.version !== "neutral-guardrails-v1") {
+			throw new Error("Document pool execution_policy.guardrails must declare version neutral-guardrails-v1");
+		}
+		if (typeof guardrails.status_footer !== "boolean" || typeof guardrails.graceful_finalization !== "boolean") {
+			throw new Error("Document pool guardrails booleans are invalid");
+		}
+		const softRepeat = positiveDocumentPoolInt(guardrails.soft_repeat_threshold, "guardrails.soft_repeat_threshold");
+		const hardRepeat = positiveDocumentPoolInt(guardrails.hard_repeat_threshold, "guardrails.hard_repeat_threshold");
+		const pingSoft = positiveDocumentPoolInt(guardrails.ping_pong_soft_cycles, "guardrails.ping_pong_soft_cycles");
+		const pingHard = positiveDocumentPoolInt(guardrails.ping_pong_hard_cycles, "guardrails.ping_pong_hard_cycles");
+		positiveDocumentPoolInt(guardrails.max_turns, "guardrails.max_turns");
+		if (hardRepeat <= softRepeat || pingHard <= pingSoft) {
+			throw new Error("Document pool guardrails hard thresholds must exceed soft thresholds");
+		}
+		const ratio = guardrails.context_finalize_ratio;
+		if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio < 0.5 || ratio > 1.0) {
+			throw new Error("Document pool guardrails.context_finalize_ratio must be in [0.5, 1.0]");
+		}
 	} else {
 		const initialTemplate = requiredDocumentPoolString(promptPolicy.initial_prompt_template, "prompt_policy.initial_prompt_template");
 		const finalPrompt = requiredDocumentPoolString(promptPolicy.final_prompt, "prompt_policy.final_prompt");
@@ -305,7 +342,7 @@ function resolveDocumentPool(profileName: string, tierReference: string): {
 		},
 		...(budgetControl ? { budgetControl } : {}),
 		idPromptExample,
-		...(unbudgeted ? { repairPromptTemplate: finalRepairPrompt } : {}),
+		...(unbudgeted ? { repairPromptTemplate: finalRepairPrompt, gracefulFinalPromptTemplate: finalGracefulPrompt } : {}),
 	};
 }
 
@@ -368,6 +405,7 @@ if (EVALUATION_TRACK === "document" && PROTOCOL_PROFILE !== "v3") {
 				failure: "trajectory safety limit, sample timeout, context overflow, tool or model failure, or invalid final after one repair; no forced finalization",
 			};
 			DEFAULT_CONTRACT.repair_prompt_template = resolved.repairPromptTemplate!;
+			DEFAULT_CONTRACT.graceful_final_prompt_template = resolved.gracefulFinalPromptTemplate!;
 		} else {
 			DEFAULT_CONTRACT.context_policy.max_total_model_tokens = resolved.candidatePool.max_total_model_tokens;
 			Object.assign(DEFAULT_CONTRACT.budget_control!, resolved.budgetControl!);
@@ -398,8 +436,10 @@ if (EVALUATION_TRACK === "document" && PROTOCOL_PROFILE !== "v3") {
 				tool.description = tool.description.replaceAll("20000 UTF-8 bytes", `${resolved.candidatePool.tool_result_max_bytes} UTF-8 bytes`);
 			}
 		}
-		for (const key of ["system_prompt", "query_prompt_template", "repair_prompt_template"] as const) {
-			DEFAULT_CONTRACT[key] = rewriteDocumentIdPrompt(DEFAULT_CONTRACT[key], resolved.idPromptExample);
+		for (const key of ["system_prompt", "query_prompt_template", "repair_prompt_template", "graceful_final_prompt_template"] as const) {
+			if (DEFAULT_CONTRACT[key] !== undefined) {
+				DEFAULT_CONTRACT[key] = rewriteDocumentIdPrompt(DEFAULT_CONTRACT[key]!, resolved.idPromptExample);
+			}
 		}
 		for (const tool of DEFAULT_CONTRACT.tool_definitions) {
 			tool.description = rewriteDocumentIdPrompt(tool.description, resolved.idPromptExample);
@@ -481,6 +521,10 @@ type UsageSummary = {
 	total_tokens: number | null;
 	total_model_tokens: number | null;
 	turns: number;
+	observed_turns?: number;
+	observed_input_tokens?: number;
+	observed_output_tokens?: number;
+	observed_total_tokens?: number;
 };
 
 type FailureKind = CanonicalContract["failure_kinds"][number];
@@ -569,6 +613,22 @@ function usageSummary(messages: readonly Message[], totalModelTokens: number): U
 	const cacheRead = available ? usages.reduce((sum, item) => sum + item.value.cacheRead, 0) : null;
 	const cacheWrite = available ? usages.reduce((sum, item) => sum + item.value.cacheWrite, 0) : null;
 	const total = available ? usages.reduce((sum, item) => sum + item.value.totalTokens, 0) : null;
+	if (available) {
+		return {
+			available,
+			input_tokens: input,
+			output_tokens: output,
+			cache_read_tokens: cacheRead,
+			cache_write_tokens: cacheWrite,
+			total_tokens: total,
+			total_model_tokens: totalModelTokens,
+			turns: assistantMessages.length,
+		};
+	}
+	const observedUsages = usages.filter((item) => item.available);
+	const observedInput = observedUsages.reduce((sum, item) => sum + item.value.input, 0);
+	const observedOutput = observedUsages.reduce((sum, item) => sum + item.value.output, 0);
+	const observedTotal = observedUsages.reduce((sum, item) => sum + item.value.totalTokens, 0);
 	return {
 		available,
 		input_tokens: input,
@@ -576,8 +636,12 @@ function usageSummary(messages: readonly Message[], totalModelTokens: number): U
 		cache_read_tokens: cacheRead,
 		cache_write_tokens: cacheWrite,
 		total_tokens: total,
-		total_model_tokens: available ? totalModelTokens : null,
+		total_model_tokens: null,
 		turns: assistantMessages.length,
+		observed_turns: observedUsages.length,
+		observed_input_tokens: observedInput,
+		observed_output_tokens: observedOutput,
+		observed_total_tokens: observedTotal,
 	};
 }
 
@@ -755,6 +819,80 @@ export function truncate(text: string, maxBytes = DEFAULT_CONTRACT.tool_result_m
 	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
 	const marker = "\n[truncated]";
 	return utf8Prefix(text, Math.max(0, maxBytes - Buffer.byteLength(marker))) + marker;
+}
+
+export type RepeatLoopStatus =
+	| { kind: "none"; streak: 0; cycles: 0; soft: false; hard: false }
+	| { kind: "1-cycle"; streak: number; cycles: 0; soft: boolean; hard: boolean }
+	| { kind: "2-cycle"; streak: 0; cycles: number; soft: boolean; hard: boolean };
+
+export function detectRepeatLoop(
+	turnSignatures: readonly string[],
+	guardrails: Pick<GuardrailsPolicy, "soft_repeat_threshold" | "hard_repeat_threshold" | "ping_pong_soft_cycles" | "ping_pong_hard_cycles">,
+): RepeatLoopStatus {
+	const len = turnSignatures.length;
+	if (len === 0) return { kind: "none", streak: 0, cycles: 0, soft: false, hard: false };
+	const last = turnSignatures[len - 1];
+	let streak = 1;
+	while (streak < len && turnSignatures[len - 1 - streak] === last) {
+		streak++;
+	}
+	if (streak >= guardrails.soft_repeat_threshold) {
+		return {
+			kind: "1-cycle",
+			streak,
+			cycles: 0,
+			soft: streak >= guardrails.soft_repeat_threshold && streak < guardrails.hard_repeat_threshold,
+			hard: streak >= guardrails.hard_repeat_threshold,
+		};
+	}
+	if (len >= 4) {
+		const b = turnSignatures[len - 1];
+		const a = turnSignatures[len - 2];
+		if (a !== b) {
+			let cycles = 0;
+			while (len - 2 * (cycles + 1) >= 0) {
+				const idxB = len - 1 - 2 * cycles;
+				const idxA = len - 2 - 2 * cycles;
+				if (turnSignatures[idxB] === b && turnSignatures[idxA] === a) {
+					cycles++;
+				} else {
+					break;
+				}
+			}
+			if (cycles >= guardrails.ping_pong_soft_cycles) {
+				return {
+					kind: "2-cycle",
+					streak: 0,
+					cycles,
+					soft: cycles >= guardrails.ping_pong_soft_cycles && cycles < guardrails.ping_pong_hard_cycles,
+					hard: cycles >= guardrails.ping_pong_hard_cycles,
+				};
+			}
+		}
+	}
+	return { kind: "none", streak: 0, cycles: 0, soft: false, hard: false };
+}
+
+export function appendToolAnnotations(
+	content: AgentToolResult<unknown>["content"],
+	annotations: readonly string[],
+	maxBytes = DEFAULT_CONTRACT.tool_result_max_bytes,
+): AgentToolResult<unknown>["content"] {
+	if (annotations.length === 0) return content;
+	const footer = annotations.join("\n");
+	const footerBlock = `\n${footer}`;
+	const footerBytes = Buffer.byteLength(footerBlock, "utf8");
+	const textIndex = content.findIndex((part): part is { type: "text"; text: string } => part.type === "text");
+	if (textIndex < 0) {
+		return [...content, { type: "text", text: footer }];
+	}
+	const body = (content[textIndex] as { type: "text"; text: string }).text;
+	const combined = `${body}${footerBlock}`;
+	const annotated = Buffer.byteLength(combined, "utf8") <= maxBytes
+		? combined
+		: `${truncate(body, Math.max(0, maxBytes - footerBytes))}${footerBlock}`;
+	return content.map((part, idx) => (idx === textIndex ? { type: "text", text: annotated } : part));
 }
 
 function writeJsonAtomicSync(path: string, payload: unknown): void {
@@ -1661,7 +1799,8 @@ function failureFromAgentError(message: string): StructuredFailure {
 	const lowered = message.toLowerCase();
 	if (
 		(lowered.includes("context") && (lowered.includes("length") || lowered.includes("overflow"))) ||
-		lowered.includes("dci_context_window_preflight")
+		lowered.includes("dci_context_window_preflight") ||
+		(lowered.includes("you passed") && lowered.includes("input tokens"))
 	) {
 		return makeFailure("context_overflow", message);
 	}
@@ -1835,6 +1974,11 @@ async function main() {
 			});
 		const readTool = codeFiles ? createCodeReadTool(sandbox, evidence) : createReadTool(sandbox, evidence);
 		const searchTools = [readTool, createBashTool(sandbox, scratch, evidence, bashTiming)];
+		const guardrails = IS_UNBUDGETED ? EXECUTION_POLICY?.guardrails : undefined;
+		const turnToolSignatures: string[] = [];
+		let recordedAssistantRef: AssistantMessage | undefined;
+		let seenCallsInTurn = 0;
+		let currentTurnRepeat: RepeatLoopStatus = { kind: "none", streak: 0, cycles: 0, soft: false, hard: false };
 		const agent = new Agent({
 			streamFn: async (currentModel, context, options) => {
 				if (tokenCounter) {
@@ -1868,11 +2012,51 @@ async function main() {
 				}
 				return undefined;
 			},
-			afterToolCall: async ({ toolCall, result, isError }) => {
-				if (toolCall.name !== "bash" || isError) return undefined;
-				const status = (result.details as { status: BashResultStatus }).status;
-				if (status === "error" || status === "terminated") return { isError: true };
-				return undefined;
+			afterToolCall: async ({ assistantMessage, toolCall, result, isError }) => {
+				const bashError =
+					toolCall.name === "bash" &&
+					!isError &&
+					(["error", "terminated"] as BashResultStatus[]).includes((result.details as { status: BashResultStatus }).status);
+				if (!IS_UNBUDGETED || !guardrails) {
+					return bashError ? { isError: true } : undefined;
+				}
+				const calls = assistantMessage.content.filter((part): part is ToolCall => part.type === "toolCall");
+				if (assistantMessage !== recordedAssistantRef) {
+					recordedAssistantRef = assistantMessage;
+					seenCallsInTurn = 0;
+					const callSigs = calls.map((call) => JSON.stringify([call.name, sortJsonKeys(call.arguments)]));
+					turnToolSignatures.push(JSON.stringify(callSigs));
+					currentTurnRepeat = detectRepeatLoop(turnToolSignatures, guardrails);
+				}
+				seenCallsInTurn++;
+				const isLastCallInTurn = seenCallsInTurn >= calls.length;
+				const annotations: string[] = [];
+				if (isLastCallInTurn) {
+					if (guardrails.status_footer) {
+						const currentTurn = turns + 1;
+						const msgUsage = readMessageUsage(assistantMessage);
+						const usedTokens = msgUsage.available ? msgUsage.value.input + msgUsage.value.output : null;
+						const contextLabel = usedTokens !== null
+							? `${usedTokens}/${args.contextWindow} (${Math.round((usedTokens * 100) / args.contextWindow)}%)`
+							: `unknown/${args.contextWindow}`;
+						annotations.push(`[status: turn=${currentTurn}/${guardrails.max_turns} | context=${contextLabel}]`);
+					}
+					if (currentTurnRepeat.kind === "1-cycle" && currentTurnRepeat.soft) {
+						annotations.push(
+							"[guardrail] Identical tool call repeated across consecutive turns without new information. Inspect the returned output, refine your search terms or parameters, or move toward your final answer.",
+						);
+					} else if (currentTurnRepeat.kind === "2-cycle" && currentTurnRepeat.soft) {
+						annotations.push(
+							"[guardrail] Alternating A-B-A-B tool call cycle detected. Stop repeating the same two calls and explore new evidence or finalize your answer.",
+						);
+					}
+				}
+				const updatedContent = annotations.length > 0 ? appendToolAnnotations(result.content, annotations) : undefined;
+				if (!bashError && !updatedContent) return undefined;
+				return {
+					...(bashError ? { isError: true } : {}),
+					...(updatedContent ? { content: updatedContent } : {}),
+				};
 			},
 			shouldStopAfterTurn: async ({ message, context }) => {
 				turns++;
@@ -1953,6 +2137,48 @@ async function main() {
 					return true;
 				}
 				if (finalizing) return true;
+				if (IS_UNBUDGETED && guardrails) {
+					const usedTokens = currentUsage.available ? currentUsage.value.input + currentUsage.value.output : null;
+					const contextRatio = usedTokens !== null ? usedTokens / args.contextWindow : null;
+					const contextTriggered = contextRatio !== null && contextRatio >= guardrails.context_finalize_ratio;
+					const turnCapTriggered = turns >= guardrails.max_turns;
+					const repeatHardTriggered = recordedAssistantRef === message && currentTurnRepeat.hard;
+					if (repeatHardTriggered || contextTriggered || turnCapTriggered) {
+						const reason = repeatHardTriggered
+							? (currentTurnRepeat.kind === "2-cycle"
+								? "repeated alternating ping-pong tool call loop"
+								: "identical tool call repeated past hard limit")
+							: contextTriggered
+								? `context usage reached ${Math.round(contextRatio! * 100)}% of ${args.contextWindow}-token window`
+								: `maximum turn limit ${guardrails.max_turns} reached`;
+						const hasEvidence = hasBodyEvidence(evidence);
+						if (hasEvidence && guardrails.graceful_finalization && DEFAULT_CONTRACT.graceful_final_prompt_template) {
+							finalizing = true;
+							pendingControl = DEFAULT_CONTRACT.graceful_final_prompt_template.replace("{reason}", reason);
+							controlEvents.push({
+								action: "graceful_finalize",
+								reason,
+								turn: turns,
+								...(contextRatio !== null ? { context_ratio: Number(contextRatio.toFixed(4)) } : {}),
+								...(repeatHardTriggered ? { repeat: currentTurnRepeat } : {}),
+								tool_choice: "none",
+							});
+							return true;
+						}
+						const failureKind: Exclude<FailureKind, "none"> = repeatHardTriggered
+							? "tool_failure"
+							: contextTriggered
+								? "context_overflow"
+								: "max_agent_steps";
+						structuredFailure = makeFailure(
+							failureKind,
+							hasEvidence
+								? `unbudgeted guardrail stopped execution: ${reason}`
+								: `unbudgeted guardrail stopped execution before a nonempty corpus read receipt: ${reason}`,
+						);
+						return true;
+					}
+				}
 				if (budgetPolicy) {
 					const calls = message.content.filter((part): part is ToolCall => part.type === "toolCall");
 					const v2Budget = budgetPolicy.max_search_turns !== undefined;
